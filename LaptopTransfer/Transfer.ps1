@@ -1,0 +1,1191 @@
+# Copies personal files from an old Windows laptop to a new one over the local network.
+# Run on BOTH laptops via START.cmd. It asks which laptop is which, unless laptops.json says so.
+param(
+    [string]$UserProfilePath = $env:USERPROFILE,
+    [switch]$AppsOnly,
+    [switch]$SettingsOnly
+)
+
+$ErrorActionPreference = 'Stop'
+$OldName   = ''
+$NewName   = ''
+# Optional: {"OldName": "...", "NewName": "..."} next to this script skips the questions.
+$NamesFile = "$PSScriptRoot\laptops.json"
+if (Test-Path -LiteralPath $NamesFile) {
+    $names = Get-Content -LiteralPath $NamesFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $OldName = [string]$names.OldName
+    $NewName = [string]$names.NewName
+}
+$ShareName = 'LaptopTransfer$'
+$TempUser  = 'laptopxfer'
+$RuleName  = 'LaptopTransfer-SMB-In'
+$Staging   = Join-Path $env:SystemDrive 'FromOldLaptop'
+$LogDir    = Join-Path $env:TEMP 'LaptopTransfer'
+# Optional: written by the dashboard. Without it everything works as before.
+$DashFile = "$PSScriptRoot\dashboard.json"
+$AppListName = 'Apps from old laptop.html'
+if ($AppsOnly) {
+    # Separate names, so this mode never touches a file transfer that is still running.
+    $ShareName = 'LaptopApps$'
+    $TempUser  = 'laptopapps'
+    $RuleName  = 'LaptopApps-SMB-In'
+    $Staging   = Join-Path $env:SystemDrive 'FromOldLaptop-Apps'
+}
+if ($SettingsOnly) {
+    $ShareName = 'LaptopSettings$'
+    $TempUser  = 'laptopsettings'
+    $RuleName  = 'LaptopSettings-SMB-In'
+    $Staging   = Join-Path $env:SystemDrive 'FromOldLaptop-Settings'
+}
+# Per-user Windows preferences that are safe to move between different machines.
+$SettingKeys = [ordered]@{
+    'Mouse'           = 'Control Panel\Mouse'
+    'Cursors'         = 'Control Panel\Cursors'
+    'Keyboard'        = 'Control Panel\Keyboard'
+    'Accessibility'   = 'Control Panel\Accessibility'
+    'Region formats'  = 'Control Panel\International'
+    'File Explorer and taskbar' = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    'Light or dark mode'        = 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+    'Accent color'    = 'Software\Microsoft\Windows\DWM'
+}
+# App preferences, relative to AppData. None of these hold passwords.
+$PreferencePaths = @(
+    'Roaming\Microsoft\Signatures', 'Roaming\Microsoft\UProof', 'Roaming\Microsoft\Templates',
+    'Roaming\Code\User\settings.json', 'Roaming\Code\User\keybindings.json', 'Roaming\Code\User\snippets',
+    'Roaming\Notepad++',
+    'Local\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'
+)
+$KnownNames = @('Desktop', 'Documents', 'Pictures', 'Music', 'Videos', 'Downloads')
+
+# ---------- shared helpers ----------
+
+function Say([string]$Text, [string]$Color = 'Gray') { Write-Host $Text -ForegroundColor $Color }
+
+function Ask-YesNo([string]$Question) {
+    while ($true) {
+        $a = (Read-Host "$Question (y/n)").Trim().ToLower()
+        if ($a -eq 'y' -or $a -eq 'yes') { return $true }
+        if ($a -eq 'n' -or $a -eq 'no') { return $false }
+    }
+}
+
+function Get-Role {
+    if ($OldName -and $env:COMPUTERNAME -eq $OldName) { return 'old' }
+    if ($NewName -and $env:COMPUTERNAME -eq $NewName) { return 'new' }
+    Say "This computer is $env:COMPUTERNAME."
+    while ($true) {
+        $a = (Read-Host 'Is it the OLD laptop (sends files) or the NEW laptop (receives them)? Type old or new').Trim().ToLower()
+        if ($a -eq 'old' -or $a -eq 'new') { return $a }
+    }
+}
+
+function Read-NewName {
+    # The new laptop shows its name next to the pairing code.
+    while ($true) {
+        $a = (Read-Host 'Computer name shown on the new laptop').Trim()
+        if ($a -match '^[A-Za-z0-9-]{1,63}$' -and $a -ne $env:COMPUTERNAME) { return $a }
+        Say 'Type the name exactly as the new laptop shows it, for example LAPTOP-ABC123.' 'Yellow'
+    }
+}
+
+function Format-Size([double]$Bytes) {
+    if ($Bytes -ge 1GB) { return ('{0:N1} GB' -f ($Bytes / 1GB)) }
+    return ('{0:N1} MB' -f ($Bytes / 1MB))
+}
+
+function Set-KeepAwake([bool]$On) {
+    if (-not ('LaptopTransfer.Power' -as [type])) {
+        Add-Type -Namespace LaptopTransfer -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);'
+    }
+    # ES_CONTINUOUS = 2147483648, ES_SYSTEM_REQUIRED = 1
+    $flags = [uint32]2147483648
+    if ($On) { $flags = [uint32]2147483649 }
+    [void][LaptopTransfer.Power]::SetThreadExecutionState($flags)
+}
+
+function ConvertTo-TransferPassword([string]$Code) {
+    # Case and dashes in the typed code do not matter.
+    return 'Xf-' + ($Code.ToLower() -replace '[^a-z0-9]', '')
+}
+
+function Get-KnownFolders {
+    # Real locations, so folders redirected into OneDrive or another drive work.
+    $result = [ordered]@{}
+    $result['Desktop']   = [Environment]::GetFolderPath('Desktop')
+    $result['Documents'] = [Environment]::GetFolderPath('MyDocuments')
+    $result['Pictures']  = [Environment]::GetFolderPath('MyPictures')
+    $result['Music']     = [Environment]::GetFolderPath('MyMusic')
+    $result['Videos']    = [Environment]::GetFolderPath('MyVideos')
+    $downloads = $null
+    try { $downloads = (New-Object -ComObject Shell.Application).Namespace('shell:Downloads').Self.Path } catch { }
+    if (-not $downloads) { $downloads = Join-Path $env:USERPROFILE 'Downloads' }
+    $result['Downloads'] = $downloads
+    return $result
+}
+
+function Get-OneDriveRoot {
+    $p = $null
+    try { $p = (Get-ItemProperty 'HKCU:\Software\Microsoft\OneDrive\Accounts\Personal' -ErrorAction Stop).UserFolder } catch { }
+    if ($p -and (Test-Path -LiteralPath $p)) { return $p.TrimEnd('\') }
+    return $null
+}
+
+function Get-MySid { return [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+
+function Test-Smb([string]$Address) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $wait = $client.BeginConnect($Address, 445, $null, $null)
+        if (-not $wait.AsyncWaitHandle.WaitOne(3000)) { return $false }
+        $client.EndConnect($wait)
+        return $true
+    } catch { return $false } finally { $client.Close() }
+}
+
+# ---------- live progress and the dashboard ----------
+
+$script:Dash = @{ Urls = @(); Token = ''; Online = $false; LastId = $null; Next = [DateTime]::MinValue; Role = ''; Mode = ''
+                  Session = ''; State = 'setup'; Command = ''; Specs = $null; Events = (New-Object System.Collections.ArrayList) }
+$script:Prog = @{ DoneBytes = [int64]0; TotalBytes = [int64]0; DoneFiles = [int64]0; TotalFiles = [int64]0
+                  Rate = [double]0; Folder = ''; Pass = 0; FreeBytes = [int64]0 }
+
+function Get-Specs {
+    # No serial numbers or account names. Each lookup may fail without losing the others.
+    $r = [ordered]@{ Name = $env:COMPUTERNAME }
+    try { $c = Get-CimInstance Win32_ComputerSystem; $r.Model = "$($c.Manufacturer) $($c.Model)".Trim(); $r.MemoryBytes = [int64]$c.TotalPhysicalMemory } catch { }
+    try { $o = Get-CimInstance Win32_OperatingSystem; $r.Windows = "$($o.Caption) (build $($o.BuildNumber))" } catch { }
+    try { $u = @(Get-CimInstance Win32_Processor)[0]; $r.Processor = "$($u.Name)".Trim(); $r.Cores = [int]$u.NumberOfCores } catch { }
+    try { $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"; $r.DiskBytes = [int64]$d.Size; $r.DiskFreeBytes = [int64]$d.FreeSpace } catch { }
+    try { $r.Disk = (@(Get-PhysicalDisk | ForEach-Object { "$($_.FriendlyName) ($($_.MediaType))" }) -join ', ') } catch { }
+    try { $r.Network = (@(Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { "$($_.InterfaceDescription), $($_.LinkSpeed)" }) -join '; ') } catch { }
+    try { $b = @(Get-CimInstance Win32_Battery)[0]; if ($b) { $r.Battery = "$($b.EstimatedChargeRemaining)%" } } catch { }
+    return $r
+}
+
+function Connect-Dashboard([string]$Role) {
+    if (-not (Test-Path -LiteralPath $DashFile)) { return }
+    try {
+        $cfg = Get-Content -LiteralPath $DashFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $script:Dash.Urls = @($cfg.Urls)
+        $script:Dash.Token = [string]$cfg.Token
+        # Skip proxy detection, which can stall for seconds on a home network.
+        [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
+        $script:Dash.Role = $Role
+        $script:Dash.Mode = 'Files'
+        if ($AppsOnly) { $script:Dash.Mode = 'Apps' }
+        if ($SettingsOnly) { $script:Dash.Mode = 'Settings' }
+        if ($Role -eq 'old') { $script:Dash.Session = [guid]::NewGuid().ToString('N') }
+        $script:Dash.Specs = Get-Specs
+        Send-Report -State 'setup'
+        if ($script:Dash.Online) { Say 'Connected to the dashboard.' 'Green' }
+        else { Say 'The dashboard is not answering. Carrying on without it; it can join later.' 'Yellow' }
+    } catch { Say "Dashboard is off: $($_.Exception.Message)" 'Yellow' }
+}
+
+function Send-Report {
+    # Never throws and never blocks the copy: the dashboard is a convenience.
+    param([string]$State, [string]$Note)
+    $d = $script:Dash
+    $now = [DateTime]::UtcNow
+    $force = [bool]($State -or $Note)
+    if ($State) { $d.State = $State }
+    if ($d.Urls.Count -eq 0) { return }
+    if ($Note -and $d.Events.Count -lt 200) { [void]$d.Events.Add(@{ At = $now.ToString('o'); Text = $Note }) }
+    if ($now -lt $d.Next -and -not ($force -and $d.Online)) { return }
+    $body = @{ Token = $d.Token; Role = $d.Role; Mode = $d.Mode; Session = $d.Session; State = $d.State
+               Progress = $script:Prog; Specs = $d.Specs; Events = @($d.Events) }
+    $json = [System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $body -Depth 5 -Compress))
+    foreach ($url in @($d.Urls)) {
+        try {
+            $r = Invoke-RestMethod -Uri "$url/api/report" -Method Post -Body $json -ContentType 'application/json' -TimeoutSec 3
+            $d.Online = $true
+            $d.Events.Clear()
+            $d.Urls = @($url) + @($d.Urls | Where-Object { $_ -ne $url })
+            $d.Next = [DateTime]::UtcNow.AddSeconds(2)
+            if ($null -ne $d.LastId -and [int64]$r.Id -gt $d.LastId -and @('start', 'pause', 'resume', 'stop') -contains $r.Command) {
+                $d.Command = [string]$r.Command
+            }
+            $d.LastId = [int64]$r.Id
+            return
+        } catch { }
+    }
+    $d.Online = $false
+    $d.Next = [DateTime]::UtcNow.AddSeconds(15)
+}
+
+function Get-KeyCommand {
+    try {
+        if ([Console]::IsInputRedirected -or -not [Console]::KeyAvailable) { return '' }
+        switch ([string][Console]::ReadKey($true).KeyChar) {
+            's' { return 'start' }
+            'p' { return 'pause' }
+            'r' { return 'resume' }
+            'q' { return 'stop' }
+        }
+    } catch { }
+    return ''
+}
+
+function Receive-Command {
+    Send-Report
+    $c = Get-KeyCommand
+    if (-not $c) { $c = $script:Dash.Command }
+    $script:Dash.Command = ''
+    return $c
+}
+
+function Wait-ForStart {
+    if (-not $script:Dash.Online) { return (Ask-YesNo 'Start copying?') }
+    Say 'Ready. Press Start on the dashboard, or S here. Q cancels.' 'Green'
+    Send-Report -State 'ready'
+    while ($true) {
+        $c = Receive-Command
+        if ($c -eq 'start') { return $true }
+        if ($c -eq 'stop') { return $false }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+function Get-SendingInterface([string]$Address) {
+    # The network card that carries traffic to the new laptop, for measuring real throughput.
+    $udp = New-Object System.Net.Sockets.UdpClient
+    try {
+        $udp.Connect($Address, 445)
+        $local = $udp.Client.LocalEndPoint.Address.ToString()
+        foreach ($n in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            foreach ($a in $n.GetIPProperties().UnicastAddresses) { if ($a.Address.ToString() -eq $local) { return $n } }
+        }
+    } catch { } finally { $udp.Close() }
+    return $null
+}
+
+function Update-Rate($Meter, [int64]$DoneBytes) {
+    # Average of the last 10 seconds. Uses the network card's counter, or copied bytes without one.
+    $value = $DoneBytes
+    if ($Meter.Nic) { try { $value = [int64]$Meter.Nic.GetIPv4Statistics().BytesSent } catch { $Meter.Nic = $null; $Meter.Points.Clear() } }
+    $now = [DateTime]::UtcNow
+    [void]$Meter.Points.Add(@($now, $value))
+    while ($Meter.Points.Count -gt 2 -and ($now - $Meter.Points[0][0]).TotalSeconds -gt 10) { $Meter.Points.RemoveAt(0) }
+    $seconds = ($now - $Meter.Points[0][0]).TotalSeconds
+    if ($seconds -lt 0.5) { return }
+    $script:Prog.Rate = [Math]::Max([double]0, ($value - $Meter.Points[0][1]) / $seconds)
+}
+
+function Update-Totals($Jobs) {
+    $b = [int64]0; $f = [int64]0
+    foreach ($j in $Jobs) { $b += $j.DoneBytes; $f += $j.DoneFiles }
+    $script:Prog.DoneBytes = $b
+    $script:Prog.DoneFiles = $f
+}
+
+function Set-JobPending($Job, $Pending) {
+    $Job.DoneBytes = [Math]::Max([int64]0, $Job.Bytes - $Pending.Bytes)
+    $Job.DoneFiles = [Math]::Max([int64]0, $Job.Files - $Pending.Files)
+}
+
+function Show-Progress {
+    $p = $script:Prog
+    $line = "  $(Format-Size $p.DoneBytes) of $(Format-Size $p.TotalBytes)"
+    if ($p.TotalBytes -gt 0) { $line += ' ({0:N0}%)' -f (100 * $p.DoneBytes / $p.TotalBytes) }
+    $line += "   $(Format-Size $p.Rate)/s"
+    if ($p.Rate -gt 100KB) {
+        $left = [TimeSpan]::FromSeconds(($p.TotalBytes - $p.DoneBytes) / $p.Rate)
+        if ($left.TotalHours -ge 1) { $line += '   about {0:N1} hours left' -f $left.TotalHours }
+        else { $line += '   about {0} min left' -f [Math]::Ceiling($left.TotalMinutes) }
+    }
+    Write-Host ("`r" + ($line + '   P pause, Q stop').PadRight(100)) -NoNewline
+}
+
+function Start-Robocopy([string[]]$CopyArgs) {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = 'robocopy.exe'
+    $info.Arguments = (@($CopyArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' ')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    return [System.Diagnostics.Process]::Start($info)
+}
+
+function Invoke-MonitoredCopy($Job, $AllJobs, [string]$Dest, $Meter) {
+    # Pause and Stop end robocopy; it skips finished files when it starts again.
+    $base = Get-SendArgs $Job $AllJobs $Dest
+    $script:Prog.Folder = $Job.Src
+    while ($true) {
+        $startBytes = $Job.DoneBytes
+        $startFiles = $Job.DoneFiles
+        $script:LogNumber++
+        $log = Join-Path $LogDir ('{0}-{1:000}.log' -f $script:LogStamp, $script:LogNumber)
+        $proc = Start-Robocopy ($base + @('/XA:O', '/R:3', '/W:5', '/MT:16', '/NP', '/NDL', '/NJH', '/BYTES', "/UNILOG:$log"))
+        $reader = $null
+        $rest = ''
+        $logBytes = [int64]0
+        $logFiles = [int64]0
+        $command = ''
+        try {
+            while (-not $proc.HasExited) {
+                Start-Sleep -Milliseconds 500
+                try {
+                    if (-not $reader -and (Test-Path -LiteralPath $log)) {
+                        $stream = New-Object System.IO.FileStream($log, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite,Delete')
+                        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::Unicode)
+                    }
+                    if ($reader) {
+                        $rest += $reader.ReadToEnd()
+                        $cut = $rest.LastIndexOf("`n")
+                        if ($cut -ge 0) {
+                            # File lines are: tab, status, tabs, size in bytes, tab, name.
+                            foreach ($m in [regex]::Matches($rest.Substring(0, $cut), '(?m)\t[ ]*(\d+)\t[^\t\r\n]+\r?$')) {
+                                $logBytes += [int64]$m.Groups[1].Value
+                                $logFiles++
+                            }
+                            $rest = $rest.Substring($cut + 1)
+                        }
+                    }
+                } catch { }
+                $written = [int64]0
+                try { $written = [int64](Get-CimInstance Win32_Process -Filter "ProcessId=$($proc.Id)").WriteTransferCount } catch { }
+                # Bytes written shows progress inside a large file; the log is the fallback.
+                $live = $logBytes
+                if ($written -gt 0 -and $written -ge $logBytes / 2) { $live = $written }
+                $Job.DoneBytes = [Math]::Min($Job.Bytes, $startBytes + $live)
+                $Job.DoneFiles = [Math]::Min($Job.Files, $startFiles + $logFiles)
+                Update-Totals $AllJobs
+                Update-Rate $Meter $script:Prog.DoneBytes
+                Show-Progress
+                $command = Receive-Command
+                if ($command -eq 'pause' -or $command -eq 'stop') { break }
+            }
+        } finally {
+            # Also reached on Ctrl+C, so robocopy never keeps running unseen.
+            if (-not $proc.HasExited) { try { $proc.Kill(); $proc.WaitForExit() } catch { } }
+            if ($reader) { $reader.Dispose() }
+            Write-Host ''
+        }
+        if ($command -ne 'pause' -and $command -ne 'stop') {
+            $Job.DoneBytes = $Job.Bytes
+            $Job.DoneFiles = $Job.Files
+            Update-Totals $AllJobs
+            return $true
+        }
+        $script:Prog.Rate = [double]0
+        $Meter.Points.Clear()
+        if ($command -eq 'stop') { return $false }
+        Say 'Paused. Press R to resume or Q to stop, here or on the dashboard.' 'Yellow'
+        Send-Report -State 'paused'
+        while ($command -ne 'resume') {
+            Start-Sleep -Milliseconds 500
+            $command = Receive-Command
+            if ($command -eq 'stop') { return $false }
+        }
+        Say 'Resuming...' 'Green'
+        Send-Report -State 'copying'
+        try { Set-JobPending $Job (Measure-Pending ($base + '/XA:O')) } catch { }
+        Update-Totals $AllJobs
+    }
+}
+
+# ---------- OLD laptop: send ----------
+
+function Get-CopyJobs {
+    $jobs = New-Object System.Collections.ArrayList
+    $seen = @{}
+    $add = {
+        param($Src, $Dest, $IsRoot)
+        if (-not $Src -or -not (Test-Path -LiteralPath $Src)) { return }
+        $key = $Src.TrimEnd('\').ToLower()
+        if ($seen.ContainsKey($key)) { return }
+        $seen[$key] = $true
+        [void]$jobs.Add([pscustomobject]@{ Src = $Src; Dest = $Dest; IsRoot = [bool]$IsRoot
+            Bytes = [int64]0; Files = [int64]0; DoneBytes = [int64]0; DoneFiles = [int64]0 })
+    }
+
+    $known = Get-KnownFolders
+    foreach ($n in $known.Keys) { & $add $known[$n] "Known\$n" $false }
+    & $add (Get-OneDriveRoot) 'OneDrive' $false
+    foreach ($d in @(Get-ChildItem -LiteralPath $env:USERPROFILE -Directory -Force -Filter 'OneDrive - *' -ErrorAction SilentlyContinue)) {
+        & $add $d.FullName ('Other\' + $d.Name) $false
+    }
+    & $add $env:USERPROFILE 'Profile' $false
+
+    Say ''
+    Say 'Your user folder is always included. Checking for anything stored elsewhere...' 'Cyan'
+    $skip = @('Windows', 'Windows.old', 'Program Files', 'Program Files (x86)', 'ProgramData', 'Users', 'PerfLogs',
+              'Recovery', 'System Volume Information', 'Documents and Settings', 'Config.Msi', 'MSOCache',
+              'Intel', 'AMD', 'NVIDIA', 'Drivers', 'SWSetup', 'OneDriveTemp', 'inetpub', 'PasswordExport')
+    foreach ($d in @(Get-ChildItem -LiteralPath "$env:SystemDrive\" -Directory -ErrorAction SilentlyContinue)) {
+        if ($skip -contains $d.Name -or $d.Name.StartsWith('$') -or $d.Name -like 'FromOldLaptop*') { continue }
+        if (Ask-YesNo "  Also copy $($d.FullName) ?") { & $add $d.FullName ('Other\C\' + $d.Name) $false }
+    }
+    foreach ($disk in @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3')) {
+        if ($disk.DeviceID -eq $env:SystemDrive -or -not $disk.Size) { continue }
+        $used = Format-Size ($disk.Size - $disk.FreeSpace)
+        if (Ask-YesNo "  Also copy all of drive $($disk.DeviceID) '$($disk.VolumeName)' ($used used) ?") {
+            & $add ($disk.DeviceID + '\') ('Other\' + $disk.DeviceID.Substring(0, 1)) $true
+        }
+    }
+    return $jobs.ToArray()
+}
+
+function Get-SendArgs($Job, $AllJobs, [string]$Dest) {
+    $xd = @()
+    $prefix = $Job.Src.TrimEnd('\').ToLower() + '\'
+    # Anything that is its own job must not be copied twice.
+    foreach ($other in $AllJobs) {
+        if ($other.Src -ne $Job.Src -and $other.Src.ToLower().StartsWith($prefix)) { $xd += $other.Src }
+    }
+    if ($Job.Dest -eq 'Profile') { $xd += (Join-Path $Job.Src 'AppData') }
+    if ($Job.IsRoot) {
+        $xd += ($Job.Src + '$RECYCLE.BIN')
+        $xd += ($Job.Src + 'System Volume Information')
+    }
+    # A drive root is hidden+system, so its attributes must not be copied to the target folder.
+    $dcopy = '/DCOPY:DAT'
+    if ($Job.IsRoot) { $dcopy = '/DCOPY:DT' }
+    $a = @($Job.Src, $Dest, '/E', '/COPY:DAT', $dcopy, '/XJ')
+    $a += @('/XF', 'NTUSER.*', 'desktop.ini', 'Thumbs.db')
+    if ($xd.Count -gt 0) { $a += '/XD'; $a += $xd }
+    return $a
+}
+
+function Measure-Pending([string[]]$BaseArgs) {
+    # Dry run: how many files and bytes still need copying. Works in any display language.
+    $out = & robocopy.exe @BaseArgs /L /R:0 /W:0 /NFL /NDL /NJH /BYTES
+    if ($LASTEXITCODE -ge 16) { throw "Could not compare folders: $($out -join ' ')" }
+    $rows = @()
+    foreach ($line in $out) {
+        if ($line -match ':\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$') {
+            $rows += , @([int64]$Matches[2], [int64]$Matches[5])
+        }
+    }
+    if ($rows.Count -lt 3) { throw 'Could not read the robocopy summary.' }
+    return [pscustomobject]@{ Files = $rows[1][0] + $rows[1][1]; Bytes = $rows[2][0]; DirsFailed = $rows[0][1] }
+}
+
+function Find-NewLaptop {
+    foreach ($name in @($NewName, "$NewName.local")) {
+        try {
+            foreach ($ip in [System.Net.Dns]::GetHostAddresses($name)) {
+                if ($ip.AddressFamily -eq 'InterNetwork' -and (Test-Smb $ip.ToString())) { return $ip.ToString() }
+            }
+        } catch { }
+    }
+    Say "Could not reach $NewName by name." 'Yellow'
+    Say 'Check that START is running there and is showing a pairing code.' 'Yellow'
+    while ($true) {
+        $ip = (Read-Host 'Type the IP address shown on the new laptop').Trim()
+        if ($ip -and (Test-Smb $ip)) { return $ip }
+        Say 'No answer at that address. Are both on the same Wi-Fi (not a guest network), with any VPN off?' 'Yellow'
+    }
+}
+
+function Connect-Share([string]$Address, [string]$Password) {
+    $root = "\\$Address\$ShareName"
+    Get-SmbMapping -ErrorAction SilentlyContinue | Where-Object { $_.RemotePath -eq $root } |
+        Remove-SmbMapping -Force -ErrorAction SilentlyContinue
+    [void](New-SmbMapping -RemotePath $root -UserName "$NewName\$TempUser" -Password $Password -Persistent $false)
+    if (-not (Test-Path -LiteralPath "$root\_info.json")) { throw 'Connected, but the transfer folder is not readable.' }
+    return $root
+}
+
+function Connect-NewLaptop {
+    if (-not $NewName) { $script:NewName = Read-NewName }
+    $address = Find-NewLaptop
+    Say "Found the new laptop at $address" 'Green'
+
+    $root = $null
+    $password = $null
+    while (-not $root) {
+        $password = ConvertTo-TransferPassword (Read-Host 'Pairing code shown on the new laptop')
+        try { $root = Connect-Share $address $password }
+        catch { Say "Could not connect: $($_.Exception.Message)" 'Yellow'; Say 'Check the code and try again.' }
+    }
+    return [pscustomobject]@{ Root = $root; Password = $password; Address = $address }
+}
+
+# ---------- OLD laptop: list of apps with download links ----------
+
+function Get-SafeUrl([string]$Url) {
+    $u = $null
+    if ([Uri]::TryCreate($Url.Trim(), [UriKind]::Absolute, [ref]$u) -and ($u.Scheme -eq 'http' -or $u.Scheme -eq 'https')) { return $u.AbsoluteUri }
+    return ''
+}
+
+function Get-NameKey([string]$Name) {
+    # "7-Zip 23.01 (x64)" and "7-Zip" compare as equal; different products do not.
+    $k = $Name.ToLower() -replace '\([^)]*\)', ' ' -replace '\b(x64|x86|64-bit|32-bit)\b', ' ' -replace '\bv?\d+(\.\d+)+\b', ' '
+    return $k -replace '[^\p{L}\p{Nd}+#]', ''
+}
+
+function Get-WingetApps {
+    # winget knows the official download address of common programs.
+    if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) { return }
+    $file = Join-Path $env:TEMP 'laptop-winget-export.json'
+    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    & winget.exe export --source winget --output $file | Out-Null
+    if (-not (Test-Path -LiteralPath $file)) { return }
+    $ids = @((Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json).Sources |
+        ForEach-Object { $_.Packages } | ForEach-Object { $_.PackageIdentifier } | Where-Object { $_ } | Sort-Object -Unique)
+    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    $i = 0
+    foreach ($id in $ids) {
+        $i++
+        Say "  Looking up $i of $($ids.Count): $id"
+        $out = @(& winget.exe show --id $id --exact --source winget)
+        $name = $id; $site = ''; $download = ''
+        foreach ($line in $out) {
+            if ($line -match ('\s(\S.*?) \[' + [regex]::Escape($id) + '\]\s*$')) { $name = $Matches[1] }
+            elseif ($line -match '^\s*Homepage:\s*(\S+)') { $site = Get-SafeUrl $Matches[1] }
+            elseif ($line -match '^\s*Installer Url:\s*(\S+)') { $download = Get-SafeUrl $Matches[1] }
+        }
+        [pscustomobject]@{ Name = $name; Download = $download; Site = $site }
+    }
+}
+
+function Get-AppList {
+    $apps = New-Object System.Collections.ArrayList
+    $winget = @{}
+    try { foreach ($w in @(Get-WingetApps)) { if ($w) { $winget[(Get-NameKey $w.Name)] = $w } } }
+    catch { Say "winget lookup failed, using other links: $($_.Exception.Message)" 'Yellow' }
+
+    $keys = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    $seen = @{}
+    foreach ($r in @(Get-ItemProperty $keys -ErrorAction SilentlyContinue)) {
+        $name = [string]$r.DisplayName
+        if (-not $name -or $r.SystemComponent -eq 1 -or $r.ParentKeyName -or $name -match '\bKB\d{6,}') { continue }
+        if ($seen.ContainsKey($name)) { continue }
+        $seen[$name] = $true
+        $site = ''
+        foreach ($u in @($r.URLInfoAbout, $r.URLUpdateInfo, $r.HelpLink)) { if ($u -and -not $site) { $site = Get-SafeUrl $u } }
+        $download = ''
+        $key = Get-NameKey $name
+        if ($winget.ContainsKey($key)) {
+            $download = $winget[$key].Download
+            if ($winget[$key].Site) { $site = $winget[$key].Site }
+            $winget[$key] | Add-Member -NotePropertyName Used -NotePropertyValue $true -Force
+        }
+        $group = 'Programs'
+        if ($name -match 'Redistributable|\bRuntime\b|\bDriver|WebView2|Update Health|\.NET (Host|Framework)') { $group = 'Components' }
+        [void]$apps.Add([pscustomobject]@{ Name = $name; Version = [string]$r.DisplayVersion; Publisher = [string]$r.Publisher; Download = $download; Site = $site; Store = ''; Group = $group })
+    }
+    # Anything winget found under a different name is listed too, rather than dropped.
+    foreach ($w in $winget.Values) {
+        if ($w.PSObject.Properties['Used']) { continue }
+        $group = 'Programs'
+        if ($w.Name -match 'Redistributable|\bRuntime\b|\bDriver|WebView2') { $group = 'Components' }
+        [void]$apps.Add([pscustomobject]@{ Name = $w.Name; Version = ''; Publisher = ''; Download = $w.Download; Site = $w.Site; Store = ''; Group = $group })
+    }
+    try {
+        $titles = @{}
+        foreach ($a in @(Get-StartApps)) { $titles[($a.AppID -split '!')[0]] = $a.Name }
+        foreach ($p in @(Get-AppxPackage | Where-Object { "$($_.SignatureKind)" -eq 'Store' -and -not $_.IsFramework })) {
+            if (-not $titles.ContainsKey($p.PackageFamilyName)) { continue }
+            $group = 'Store'
+            if ($p.Name -like 'Microsoft*') { $group = 'Microsoft' }
+            [void]$apps.Add([pscustomobject]@{ Name = $titles[$p.PackageFamilyName]; Version = "$($p.Version)"; Publisher = ''; Download = ''; Site = ''
+                Store = 'ms-windows-store://pdp/?PFN=' + [Uri]::EscapeDataString($p.PackageFamilyName); Group = $group })
+        }
+    } catch { Say "Could not list Microsoft Store apps: $($_.Exception.Message)" 'Yellow' }
+    return $apps.ToArray()
+}
+
+function ConvertTo-AppPage($Apps) {
+    $enc = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
+    $h = New-Object System.Text.StringBuilder
+    [void]$h.Append('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Apps from old laptop</title><style>' +
+        'body{font:16px/1.5 "Segoe UI",sans-serif;max-width:960px;margin:32px auto;padding:0 16px;color:#1b1b1b}' +
+        'table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px;border-bottom:1px solid #ddd;vertical-align:top}' +
+        'small{color:#595959}a{margin-right:16px}h2{margin-top:32px}</style></head><body><h1>Apps from old laptop</h1>' +
+        '<p><b>Download</b> is the installer address from Microsoft''s winget catalog. <b>Website</b> is the maker''s site. ' +
+        '<b>Store</b> opens the Microsoft Store. <b>Search</b> is a web search: check that you are on the maker''s real site before downloading.</p>')
+    $groups = [ordered]@{ Programs = 'Programs'; Store = 'Microsoft Store apps'; Microsoft = 'Microsoft apps (many come with Windows)'
+                          Components = 'Drivers and components (usually installed automatically)' }
+    foreach ($g in $groups.Keys) {
+        $rows = @($Apps | Where-Object { $_.Group -eq $g } | Sort-Object Name)
+        if ($rows.Count -eq 0) { continue }
+        [void]$h.Append("<h2>$($groups[$g]) ($($rows.Count))</h2><table><tr><th>App</th><th>Get it</th></tr>")
+        foreach ($a in $rows) {
+            $links = ''
+            if ($a.Download) { $links += "<a href=""$(& $enc $a.Download)"">Download</a>" }
+            if ($a.Site) { $links += "<a href=""$(& $enc $a.Site)"">Website</a>" }
+            if ($a.Store) { $links += "<a href=""$(& $enc $a.Store)"">Store</a>" }
+            if (-not $a.Download -and -not $a.Store) {
+                $q = [Uri]::EscapeDataString("$($a.Name) $($a.Publisher) official download")
+                $links += "<a href=""https://www.bing.com/search?q=$q"">Search</a>"
+            }
+            $info = (@($a.Publisher, $a.Version) | Where-Object { $_ }) -join ', '
+            [void]$h.Append("<tr><td>$(& $enc $a.Name)<br><small>$(& $enc $info)</small></td><td>$links</td></tr>")
+        }
+        [void]$h.Append('</table>')
+    }
+    [void]$h.Append('</body></html>')
+    return $h.ToString()
+}
+
+function Send-AppList([string]$Root) {
+    Say 'Listing installed apps and finding download links (can take a few minutes)...' 'Cyan'
+    $apps = @(Get-AppList)
+    if ($apps.Count -eq 0) { throw 'No installed apps were found.' }
+    ConvertTo-AppPage $apps | Set-Content -LiteralPath "$Root\$AppListName" -Encoding UTF8
+    Say "Sent a list of $($apps.Count) apps." 'Green'
+}
+
+# ---------- settings, app preferences and Wi-Fi ----------
+
+function Test-SettingKey([string]$Key) { return (Test-Path -LiteralPath "HKCU:\$Key") }
+
+function Export-SettingKeys([string]$Folder) {
+    [void](New-Item -ItemType Directory -Force -Path $Folder)
+    foreach ($n in $SettingKeys.Keys) {
+        if (-not (Test-SettingKey $SettingKeys[$n])) { continue }
+        & reg.exe export "HKCU\$($SettingKeys[$n])" "$Folder\$n.reg" /y | Out-Null
+        if ($LASTEXITCODE -ne 0) { Say "  Could not save: $n" 'Yellow' }
+    }
+}
+
+function Get-WallpaperFile {
+    $p = [string](Get-ItemProperty 'HKCU:\Control Panel\Desktop').WallPaper
+    if (-not $p) { return $null }
+    if (Test-Path -LiteralPath $p) { return $p }
+    $p = Join-Path $env:APPDATA 'Microsoft\Windows\Themes\TranscodedWallpaper'
+    if (Test-Path -LiteralPath $p) { return $p }
+    return $null
+}
+
+function Set-Wallpaper([string]$Path) {
+    if (-not ('LaptopTransfer.Desktop' -as [type])) {
+        Add-Type -Namespace LaptopTransfer -Name Desktop -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool SystemParametersInfo(uint action, uint param, string value, uint flags);'
+    }
+    # 20 = SPI_SETDESKWALLPAPER, 3 = save it and tell Windows
+    if (-not [LaptopTransfer.Desktop]::SystemParametersInfo(20, 0, $Path, 3)) { throw 'Windows did not accept the wallpaper.' }
+}
+
+function Send-Settings([string]$Root) {
+    $dest = "$Root\Settings"
+    [void](New-Item -ItemType Directory -Force -Path $dest)
+    Say 'Sending Windows settings...' 'Cyan'
+    try { Export-SettingKeys "$dest\Windows" } catch { Say "  Windows settings: $($_.Exception.Message)" 'Yellow' }
+    try {
+        $w = Get-WallpaperFile
+        if ($w) {
+            $ext = [System.IO.Path]::GetExtension($w)
+            if (-not $ext) { $ext = '.jpg' }
+            Copy-Item -LiteralPath $w -Destination "$dest\wallpaper$ext" -Force
+        }
+    } catch { Say "  Wallpaper: $($_.Exception.Message)" 'Yellow' }
+
+    Say 'Sending app preferences...' 'Cyan'
+    foreach ($p in $PreferencePaths) {
+        try {
+            $src = "$env:USERPROFILE\AppData\$p"
+            if (-not (Test-Path -LiteralPath $src)) { continue }
+            $to = "$dest\AppData\$p"
+            if (Test-Path -LiteralPath $src -PathType Container) {
+                & robocopy.exe $src $to /E /COPY:DAT /DCOPY:DAT /XJ /R:1 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
+                if ($LASTEXITCODE -ge 8) { Say "  Some files could not be read: $p" 'Yellow' }
+            } else {
+                [void](New-Item -ItemType Directory -Force -Path (Split-Path $to))
+                Copy-Item -LiteralPath $src -Destination $to -Force
+            }
+        } catch { Say "  ${p}: $($_.Exception.Message)" 'Yellow' }
+    }
+
+    Say 'Sending saved Wi-Fi networks...' 'Cyan'
+    # These files hold readable passwords, so the local copy is always deleted.
+    $tmp = Join-Path $env:TEMP ('wifi-' + [guid]::NewGuid().ToString('N'))
+    try {
+        [void](New-Item -ItemType Directory -Force -Path $tmp)
+        & netsh.exe wlan export profile key=clear "folder=$tmp" | Out-Null
+        $files = @(Get-ChildItem -LiteralPath $tmp -Filter '*.xml')
+        if ($files.Count -gt 0) {
+            [void](New-Item -ItemType Directory -Force -Path "$dest\WiFi")
+            foreach ($f in $files) { Copy-Item -LiteralPath $f.FullName -Destination "$dest\WiFi" -Force }
+        }
+        Say "  $($files.Count) Wi-Fi networks sent."
+    } catch { Say "  Wi-Fi: $($_.Exception.Message)" 'Yellow' }
+    finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Install-Settings {
+    $from = "$Staging\Settings"
+    if (-not (Test-Path -LiteralPath $from)) { return }
+    Say ''
+    Say 'Settings, app preferences and Wi-Fi networks from the old laptop are ready.' 'Cyan'
+    try {
+        if (-not (Ask-YesNo 'Apply them to this laptop? (your current Windows settings are backed up first)')) {
+            Say "Not applied. Everything except the Wi-Fi passwords stays in $from."
+            return
+        }
+        $keep = Join-Path $env:LOCALAPPDATA 'LaptopTransfer'
+        $backup = Join-Path $keep ('settings-backup-{0:yyyyMMdd-HHmmss}' -f (Get-Date))
+
+        $regs = @(Get-ChildItem -LiteralPath "$from\Windows" -Filter '*.reg' -ErrorAction SilentlyContinue)
+        if ($regs.Count -gt 0) {
+            Export-SettingKeys $backup
+            foreach ($n in $SettingKeys.Keys) {
+                $file = "$from\Windows\$n.reg"
+                if (-not (Test-Path -LiteralPath $file)) { continue }
+                & reg.exe import $file | Out-Null
+                if ($LASTEXITCODE -eq 0) { Say "  Applied: $n" } else { Say "  Could not apply: $n" 'Yellow' }
+            }
+        }
+        foreach ($w in @(Get-ChildItem -LiteralPath $from -Filter 'wallpaper.*')) {
+            try {
+                [void](New-Item -ItemType Directory -Force -Path $keep)
+                $target = Join-Path $keep $w.Name
+                Copy-Item -LiteralPath $w.FullName -Destination $target -Force
+                Set-Wallpaper $target
+                Say '  Applied: wallpaper'
+            } catch { Say "  Could not apply the wallpaper: $($_.Exception.Message)" 'Yellow' }
+        }
+        foreach ($p in $PreferencePaths) {
+            try {
+                $src = "$from\AppData\$p"
+                $to = "$env:USERPROFILE\AppData\$p"
+                if (-not (Test-Path -LiteralPath $src)) { continue }
+                if (Test-Path -LiteralPath $src -PathType Container) { Merge-Folder $src $to }
+                elseif (Test-Path -LiteralPath $to) { Say "  Kept this laptop's own version of $p" }
+                else {
+                    [void](New-Item -ItemType Directory -Force -Path (Split-Path $to))
+                    Copy-Item -LiteralPath $src -Destination $to
+                    Say "  Added: $p"
+                }
+            } catch { Say "  ${p}: $($_.Exception.Message)" 'Yellow' }
+        }
+        $added = 0
+        foreach ($f in @(Get-ChildItem -LiteralPath "$from\WiFi" -Filter '*.xml' -ErrorAction SilentlyContinue)) {
+            try {
+                $name = ([xml](Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8)).WLANProfile.name
+                & netsh.exe wlan show profile "name=$name" | Out-Null
+                if ($LASTEXITCODE -eq 0) { continue }
+                & netsh.exe wlan add profile "filename=$($f.FullName)" | Out-Null
+                if ($LASTEXITCODE -eq 0) { $added++ } else { Say "  Could not add Wi-Fi network: $name" 'Yellow' }
+            } catch { Say "  Wi-Fi: $($_.Exception.Message)" 'Yellow' }
+        }
+        Say "  $added Wi-Fi networks added."
+        Say 'Settings applied. Sign out and back in to see all of them.' 'Green'
+        if ($regs.Count -gt 0) { Say "To undo the Windows settings, double-click the files in $backup" }
+    } finally {
+        # Readable Wi-Fi passwords must not be left on disk, whatever happened above.
+        Remove-PrivateFolder "$from\WiFi"
+    }
+}
+
+# ---------- browser passwords: the browser's own export and import, done by the user ----------
+
+function Send-BrowserPasswords([string]$Root) {
+    Say ''
+    Say 'BROWSER PASSWORDS' 'Cyan'
+    Say 'If your browser already syncs passwords, skip this: signing in on the new laptop is enough.'
+    if (-not (Ask-YesNo 'Export browser passwords now?')) { return }
+    $folder = Join-Path $env:SystemDrive 'PasswordExport'
+    if (Test-Path -LiteralPath $folder) { throw "$folder already exists. Check what is in it, remove it, and run SETTINGS again." }
+    try {
+        [void](New-Item -ItemType Directory -Path $folder)
+        $me = Get-MySid
+        & icacls.exe $folder /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*${me}:(OI)(CI)F" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not protect $folder" }
+        Say 'In each browser you use, type the address shown and choose Export passwords (or Download file):'
+        Say '  Chrome   chrome://password-manager/settings'
+        Say '  Edge     edge://wallet/passwords      (three-dot menu)'
+        Say '  Firefox  about:logins                 (three-dot menu)'
+        Say 'Windows asks for your PIN or password. In the Save window, put this in front of the file name:'
+        Say "  $folder\" 'Green'
+        Say 'Use a different file name for each browser, such as chrome.csv and edge.csv.'
+        while ($true) {
+            [void](Read-Host 'Press Enter when every export is saved')
+            $files = @(Get-ChildItem -LiteralPath $folder -Filter '*.csv' -File)
+            if ($files.Count -gt 0) { break }
+            Say "No .csv file found in $folder" 'Yellow'
+            if (-not (Ask-YesNo 'Try again?')) { return }
+        }
+        [void](New-Item -ItemType Directory -Force -Path "$Root\Passwords")
+        foreach ($f in $files) { Copy-Item -LiteralPath $f.FullName -Destination "$Root\Passwords" -Force }
+        Say "  $($files.Count) password files sent: $(($files | ForEach-Object { $_.Name }) -join ', ')" 'Green'
+        Say 'If you saved an export anywhere else (such as Downloads), delete that copy now.' 'Yellow'
+    } finally {
+        Remove-PrivateFolder $folder
+    }
+}
+
+function Remove-PrivateFolder([string]$Folder) {
+    Remove-Item -LiteralPath $Folder -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $Folder) { Say "Delete this folder yourself, it holds readable passwords: $Folder" 'Red' }
+}
+
+function Import-BrowserPasswords {
+    $folder = "$Staging\Passwords"
+    if (-not (Test-Path -LiteralPath $folder)) { return }
+    try {
+        Say ''
+        Say 'BROWSER PASSWORDS have arrived. Import them in the matching browser:' 'Cyan'
+        Say '  Chrome   chrome://password-manager/settings   Import passwords'
+        Say '  Edge     edge://wallet/passwords              three-dot menu, Import passwords'
+        Say '  Firefox  about:logins                         three-dot menu, Import from a File'
+        Say 'Files to choose:'
+        foreach ($f in @(Get-ChildItem -LiteralPath $folder -Filter '*.csv')) { Say "  $($f.FullName)" 'Green' }
+        Say 'Check that a few passwords show up in the browser before you answer.'
+        while (-not (Ask-YesNo 'Imported? y deletes these readable files')) { Say 'Take your time. The files stay until you answer y or close this window with Ctrl+C.' }
+    } finally {
+        Remove-PrivateFolder $folder
+    }
+}
+
+function Invoke-OldLaptopExtra {
+    Say 'OLD laptop: no files are copied in this mode, and nothing here is changed.' 'Green'
+    Connect-Dashboard 'old'
+    $link = Connect-NewLaptop
+    try {
+        Send-Report -State 'sending'
+        if ($AppsOnly) { Send-AppList $link.Root } else {
+            Send-Settings $link.Root
+            # A problem here must not lose the settings that were already sent.
+            try { Send-BrowserPasswords $link.Root } catch { Say "Browser passwords were not sent: $($_.Exception.Message)" 'Yellow' }
+        }
+        @{ Missing = 0 } | ConvertTo-Json | Set-Content -LiteralPath "$($link.Root)\_done.json" -Encoding UTF8
+        Say 'DONE. Continue on the new laptop.' 'Green'
+        Send-Report -State 'done'
+    } finally {
+        Get-SmbMapping -ErrorAction SilentlyContinue | Where-Object { $_.RemotePath -like "*\$ShareName" } |
+            Remove-SmbMapping -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-OldLaptop {
+    Say 'OLD laptop: this one SENDS. Nothing on it is changed or deleted.' 'Green'
+    Say 'Close Outlook, Office, browsers and other open programs first, and stay plugged in.'
+    Say ''
+    Connect-Dashboard 'old'
+    $link = Connect-NewLaptop
+    $address = $link.Address
+    $root = $link.Root
+    $password = $link.Password
+
+    try {
+        $jobs = @(Get-CopyJobs)
+        Remove-Item -LiteralPath "$root\_done.json" -Force -ErrorAction SilentlyContinue
+
+        Say ''
+        Say 'Measuring what needs copying (this can take a few minutes)...' 'Cyan'
+        Send-Report -State 'measuring'
+        $total = [int64]0
+        $files = [int64]0
+        foreach ($j in $jobs) {
+            $m = Measure-Pending ((Get-SendArgs $j $jobs "$root\$($j.Dest)") + '/XA:O')
+            $j.Bytes = $m.Bytes
+            $j.Files = $m.Files
+            $total += $m.Bytes
+            $files += $m.Files
+            Send-Report -Note "Measured $($j.Src): $($m.Files) files, $(Format-Size $m.Bytes)"
+            Say ('  {0,-55} {1,9} files  {2,10}' -f $j.Src, $m.Files, (Format-Size $m.Bytes))
+        }
+        $cloud = [int64]0
+        foreach ($j in $jobs) { $cloud += (Measure-Pending ((Get-SendArgs $j $jobs "$root\$($j.Dest)") + '/IA:O')).Files }
+        if ($cloud -gt 0) {
+            Say "  $cloud files exist only in the cloud (OneDrive etc.) and are skipped; sign in on the new laptop to get them." 'Yellow'
+        }
+        $free = [int64](Get-Content -LiteralPath "$root\_info.json" -Raw | ConvertFrom-Json).FreeBytes
+        Say ''
+        Say "To copy: $(Format-Size $total).  Free on the new laptop: $(Format-Size $free)." 'Cyan'
+        if ($total + 10GB -gt $free) { throw 'Not enough free space on the new laptop (10 GB is kept spare). Free some up, then run START again.' }
+        $script:Prog.TotalBytes = $total
+        $script:Prog.TotalFiles = $files
+
+        $withSettings = Ask-YesNo 'Also send Windows settings, app preferences and saved Wi-Fi passwords?'
+        if (-not (Wait-ForStart)) {
+            Say 'Cancelled. Nothing was copied.'
+            Send-Report -State 'stopped' -Note 'Cancelled before copying'
+            return
+        }
+
+        [void](New-Item -ItemType Directory -Force -Path $LogDir)
+        $script:LogStamp = 'copy-{0:yyyyMMdd-HHmmss}' -f (Get-Date)
+        $script:LogNumber = 0
+        $meter = @{ Nic = (Get-SendingInterface $address); Points = (New-Object System.Collections.ArrayList) }
+        $began = Get-Date
+        Say "Started at $($began.ToString('t'))"
+
+        # Up to 3 passes: robocopy only re-sends what is missing, so Wi-Fi drops are recovered.
+        $pending = [int64]0
+        for ($pass = 1; $pass -le 3; $pass++) {
+            $script:Prog.Pass = $pass
+            Send-Report -State 'copying'
+            if ($pass -gt 1) {
+                if ($pending -lt 0) { Say "Reconnecting. Pass $pass of 3..." 'Yellow' }
+                else { Say "$pending items are still missing. Pass $pass of 3..." 'Yellow' }
+                Send-Report -Note "Pass $pass of 3"
+                Start-Sleep -Seconds 10
+                $address = Find-NewLaptop
+                $root = Connect-Share $address $password
+            }
+            foreach ($j in $jobs) {
+                Say "Copying $($j.Src)" 'Cyan'
+                Send-Report -Note "Copying $($j.Src)"
+                if (-not (Invoke-MonitoredCopy $j $jobs "$root\$($j.Dest)" $meter)) {
+                    Say 'Stopped. Files already copied stay on the new laptop.' 'Yellow'
+                    Say 'To carry on later, run START here again. The pairing code stays the same while the new laptop''s window is open.'
+                    Send-Report -State 'stopped' -Note 'Stopped by you'
+                    return
+                }
+            }
+            $script:Prog.Rate = [double]0
+            $script:Prog.Folder = ''
+            Send-Report -State 'verifying'
+            Say 'Verifying...' 'Cyan'
+            $pending = [int64]0
+            try {
+                foreach ($j in $jobs) {
+                    $m = Measure-Pending ((Get-SendArgs $j $jobs "$root\$($j.Dest)") + '/XA:O')
+                    $pending += $m.Files + $m.DirsFailed
+                    Set-JobPending $j $m
+                    Send-Report
+                }
+                Update-Totals $jobs
+            } catch {
+                Say "Verification was interrupted: $($_.Exception.Message)" 'Yellow'
+                $pending = -1
+            }
+            if ($pending -eq 0) { break }
+        }
+        if ($pending -eq -1) { throw 'The connection dropped and the copy could not be verified. Run START again; it will resume.' }
+
+        $ended = Get-Date
+        $took = $ended - $began
+        Say ('Copied {0}. Started {1:t}, stopped {2:t}, took {3:00}:{4:00}:{5:00}.' -f (Format-Size $script:Prog.DoneBytes), $began, $ended, [Math]::Floor($took.TotalHours), $took.Minutes, $took.Seconds) 'Green'
+
+        # Programs themselves cannot be copied, so send a page of download links.
+        try { Send-AppList $root } catch { Say "Could not send the app list: $($_.Exception.Message)" 'Yellow' }
+        if ($withSettings) {
+            Say 'Browser passwords are a separate step: run SETTINGS on both laptops after this.' 'Yellow'
+            try { Send-Settings $root } catch { Say "Could not send settings: $($_.Exception.Message)" 'Yellow' }
+        }
+
+        if ($pending -gt 0) {
+            Say "$pending items could not be copied, usually because a program has them open." 'Yellow'
+            Say "Details are in $LogDir" 'Yellow'
+            Send-Report -Note "$pending items could not be copied"
+            if (-not (Ask-YesNo 'Finish anyway? (n = stop here, close programs, run START again)')) {
+                Send-Report -State 'stopped' -Note 'Stopped with items missing'
+                return
+            }
+        }
+        @{ Missing = $pending } | ConvertTo-Json | Set-Content -LiteralPath "$root\_done.json" -Encoding UTF8
+        if ($pending -eq 0) { Say 'DONE. Every selected file is on the new laptop.' 'Green' }
+        Send-Report -State 'done' -Note 'All folders sent'
+        Say 'Now go to the new laptop and follow its prompt.' 'Green'
+    } finally {
+        Get-SmbMapping -ErrorAction SilentlyContinue | Where-Object { $_.RemotePath -like "*\$ShareName" } |
+            Remove-SmbMapping -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# ---------- NEW laptop: receive ----------
+
+function Open-Receiver([string]$Code) {
+    $secure = ConvertTo-SecureString (ConvertTo-TransferPassword $Code) -AsPlainText -Force
+    $expires = (Get-Date).AddDays(3)
+    if (Get-LocalUser -Name $TempUser -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $TempUser }
+    [void](New-LocalUser -Name $TempUser -Password $secure -AccountExpires $expires -Description 'Temporary laptop transfer account')
+
+    [void](New-Item -ItemType Directory -Force -Path $Staging)
+    $me = Get-MySid
+    & icacls.exe $Staging /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*${me}:(OI)(CI)F" "${TempUser}:(OI)(CI)M" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not set permissions on $Staging" }
+
+    if ((Get-Service LanmanServer).Status -ne 'Running') { Start-Service LanmanServer }
+    Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue | Remove-SmbShare -Force
+    [void](New-SmbShare -Name $ShareName -Path $Staging -FullAccess "$env:COMPUTERNAME\$TempUser" -EncryptData $true)
+
+    Remove-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue
+    [void](New-NetFirewallRule -Name $RuleName -DisplayName 'Laptop transfer (temporary)' -Direction Inbound -Action Allow `
+        -Protocol TCP -LocalPort 445 -RemoteAddress LocalSubnet -Profile Any)
+}
+
+function Close-Receiver {
+    # Each step on its own, so one failure never leaves the rest behind.
+    try { Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue | Remove-SmbShare -Force } catch { Say "Could not remove the share: $_" 'Yellow' }
+    try { Remove-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue } catch { Say "Could not remove the firewall rule: $_" 'Yellow' }
+    try {
+        if (Get-LocalUser -Name $TempUser -ErrorAction SilentlyContinue) {
+            & icacls.exe $Staging /remove:g $TempUser | Out-Null
+            Remove-LocalUser -Name $TempUser
+        }
+    } catch { Say "Could not remove the temporary account: $_" 'Yellow' }
+}
+
+function Write-Info {
+    $drive = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
+    $script:Prog.FreeBytes = [int64]$drive.FreeSpace
+    @{ FreeBytes = [int64]$drive.FreeSpace } | ConvertTo-Json | Set-Content -LiteralPath "$Staging\_info.json" -Encoding UTF8
+}
+
+function Merge-Folder([string]$From, [string]$To) {
+    if (-not (Test-Path -LiteralPath $From)) { return }
+    Say "Moving into $To" 'Cyan'
+    Send-Report -State 'moving' -Note "Moving into $To"
+    # /XC /XN /XO: never overwrite a file that already exists on the new laptop.
+    & robocopy.exe $From $To /E /MOV /COPY:DAT /DCOPY:DAT /XJ /XC /XN /XO /R:1 /W:1 /MT:8 /NP /NFL /NDL /NJH /NJS | Out-Host
+    if ($LASTEXITCODE -ge 8) { Say "  Some files could not be moved; they are still in $From" 'Yellow' }
+
+    # Whatever is left already exists at the destination. Drop only byte-identical copies.
+    foreach ($f in @(Get-ChildItem -LiteralPath $From -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+        try {
+            $target = Get-Item -LiteralPath ($To.TrimEnd('\') + $f.FullName.Substring($From.Length)) -Force
+            if ($target.Length -ne $f.Length) { continue }
+            if ($target.Attributes -band [System.IO.FileAttributes]::Offline) { continue }
+            if ((Get-FileHash -LiteralPath $target.FullName).Hash -eq (Get-FileHash -LiteralPath $f.FullName).Hash) {
+                Remove-Item -LiteralPath $f.FullName -Force
+            }
+        } catch { }
+    }
+    # Directory.Delete with $false only ever removes empty folders.
+    $dirs = @(Get-ChildItem -LiteralPath $From -Recurse -Directory -Force -ErrorAction SilentlyContinue |
+        Sort-Object { $_.FullName.Length } -Descending | ForEach-Object { $_.FullName })
+    foreach ($d in ($dirs + $From)) { try { [System.IO.Directory]::Delete($d, $false) } catch { } }
+}
+
+function Publish-AppList {
+    if (-not (Test-Path -LiteralPath "$Staging\$AppListName")) { return }
+    $page = Join-Path (Get-KnownFolders)['Desktop'] $AppListName
+    Copy-Item -LiteralPath "$Staging\$AppListName" -Destination $page -Force -ErrorAction Stop
+    Say "App list saved on your Desktop: $AppListName" 'Green'
+    Start-Process explorer.exe "`"$page`""
+}
+
+function Invoke-NewLaptop {
+    Say 'NEW laptop: this one RECEIVES.' 'Green'
+    Connect-Dashboard 'new'
+    if ($AppsOnly -or $SettingsOnly) {
+        Remove-Item -LiteralPath "$Staging\_done.json" -Force -ErrorAction SilentlyContinue
+        # Left behind only if this window was closed by force last time.
+        Remove-PrivateFolder "$Staging\Passwords"
+        Remove-PrivateFolder "$Staging\Settings\WiFi"
+    }
+    elseif (Test-Path -LiteralPath "$Staging\_done.json") {
+        Say "A finished transfer is already waiting in $Staging."
+        if (Ask-YesNo 'Move those files into place now? (n = receive from the old laptop again)') {
+            Complete-Transfer
+            return
+        }
+        Remove-Item -LiteralPath "$Staging\_done.json" -Force
+    }
+    Say 'While this window is open it uses a temporary account, shared folder and firewall rule'
+    Say '(local network only). All three are removed automatically at the end.'
+    if (-not (Ask-YesNo 'Set that up now?')) { return }
+
+    $alphabet = 'abcdefghjkmnpqrstuvwxyz23456789'
+    $bytes = New-Object byte[] 12
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $rng.GetBytes($bytes)
+    $chars = -join ($bytes | ForEach-Object { $alphabet[$_ % $alphabet.Length] })
+    $code = $chars.Substring(0, 4) + '-' + $chars.Substring(4, 4) + '-' + $chars.Substring(8, 4)
+
+    $done = $null
+    try {
+        Open-Receiver $code
+        Write-Info
+        $ips = @(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } | ForEach-Object { $_.IPv4Address.IPAddress })
+        Say ''
+        Say "  PAIRING CODE:  $code" 'Green'
+        Say "  Computer name: $env:COMPUTERNAME" 'Green'
+        Say "  IP address:    $($ips -join ', ')" 'Green'
+        Say ''
+        $launcher = 'START'
+        if ($AppsOnly) { $launcher = 'APPS' }
+        if ($SettingsOnly) { $launcher = 'SETTINGS' }
+        Say "Now run $launcher on the old laptop. Leave this window open, the lid open and the charger in."
+        Say 'Waiting for the old laptop to finish...'
+        Send-Report -State 'waiting'
+        $tick = 0
+        while (-not (Test-Path -LiteralPath "$Staging\_done.json")) {
+            Start-Sleep -Seconds 5
+            $tick++
+            if ($tick % 12 -eq 0) { try { Write-Info } catch { } }
+            Send-Report
+        }
+        Start-Sleep -Seconds 2
+        $done = Get-Content -LiteralPath "$Staging\_done.json" -Raw | ConvertFrom-Json
+    } finally {
+        Close-Receiver
+        Say 'Temporary network access closed.'
+    }
+    Send-Report -State 'arrived'
+
+    Publish-AppList
+    if ($AppsOnly -or $SettingsOnly) {
+        try { Install-Settings } finally { Import-BrowserPasswords }
+        Remove-Item -LiteralPath "$Staging\_done.json", "$Staging\_info.json", "$Staging\$AppListName" -Force -ErrorAction SilentlyContinue
+        try { [System.IO.Directory]::Delete($Staging, $false) } catch { }
+        Send-Report -State 'done'
+        return
+    }
+
+    Say ''
+    Say 'All files have arrived.' 'Green'
+    if ($done.Missing -gt 0) { Say "The old laptop reported $($done.Missing) items it could not copy." 'Yellow' }
+    Say "They are in $Staging. Next step: move them into your own Desktop, Documents, etc."
+    Say 'Existing files on this laptop are never overwritten.'
+    if (-not (Ask-YesNo 'Move them into place now?')) {
+        Say "OK, everything stays in $Staging. Run START here again to do this later."
+        return
+    }
+    Complete-Transfer
+}
+
+function Complete-Transfer {
+    $known = Get-KnownFolders
+    foreach ($n in $KnownNames) { Merge-Folder "$Staging\Known\$n" $known[$n] }
+    $od = Get-OneDriveRoot
+    if ($od) { Merge-Folder "$Staging\OneDrive" $od }
+    elseif (Test-Path -LiteralPath "$Staging\OneDrive") { Say "OneDrive is not set up here, so its files stay in $Staging\OneDrive" 'Yellow' }
+    Merge-Folder "$Staging\Profile" $env:USERPROFILE.TrimEnd('\')
+    try { [System.IO.Directory]::Delete("$Staging\Known", $false) } catch { }
+    Install-Settings
+    Remove-Item -LiteralPath "$Staging\_done.json", "$Staging\_info.json" -Force -ErrorAction SilentlyContinue
+
+    Say ''
+    Say 'FINISHED.' 'Green'
+    Send-Report -State 'done' -Note 'Files are in place'
+    Say "Look in $Staging for what was left there on purpose:"
+    Say '  Known, Profile, OneDrive = files whose name already exists here, or that could not be moved'
+    Say '  Other                    = folders from outside your user folder'
+    Say '  Apps from old laptop     = download links (also on your Desktop)'
+    Say 'Check your files before you erase the old laptop.' 'Yellow'
+    Start-Process explorer.exe $Staging
+}
+
+# ---------- start ----------
+
+$principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Say 'Asking Windows for administrator permission...'
+    try {
+        $extra = ''
+        if ($AppsOnly) { $extra = ' -AppsOnly' }
+        if ($SettingsOnly) { $extra = ' -SettingsOnly' }
+        Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -UserProfilePath `"$env:USERPROFILE`"$extra"
+        exit 0
+    } catch { Say 'Administrator permission is needed. Run START again and choose Yes.' 'Red'; exit 1 }
+}
+
+try {
+    if ($UserProfilePath.TrimEnd('\') -ne $env:USERPROFILE.TrimEnd('\')) {
+        throw "Administrator permission came from a different account ($env:USERNAME). Sign in to Windows with the account whose files you are moving, make it an administrator, and run START again."
+    }
+    Set-KeepAwake $true
+    Say '=== Laptop transfer ===' 'Cyan'
+    Say 'Tip: clicking inside this window can freeze it. Press Enter to continue.'
+    Say ''
+    if ((Get-Role) -eq 'new') { Invoke-NewLaptop }
+    elseif ($AppsOnly -or $SettingsOnly) { Invoke-OldLaptopExtra }
+    else { Invoke-OldLaptop }
+} catch {
+    Say ''
+    Say "STOPPED: $($_.Exception.Message)" 'Red'
+    Say "(line $($_.InvocationInfo.ScriptLineNumber))"
+    Send-Report -State 'failed' -Note $_.Exception.Message
+} finally {
+    if (@('done', 'stopped', 'failed') -notcontains $script:Dash.State) { Send-Report -State 'closed' }
+    try { Set-KeepAwake $false } catch { }
+    [void](Read-Host 'Press Enter to close')
+}

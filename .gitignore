@@ -1,0 +1,9 @@
+# Holds the dashboard token and transfer logs
+dashboard/data/
+dashboard.json
+# Your own computer names
+laptops.json
+# Built from LaptopTransfer/
+*.zip
+__pycache__/
+.DS_Store

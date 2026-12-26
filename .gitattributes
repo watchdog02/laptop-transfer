@@ -1,0 +1,8 @@
+# Windows needs these line endings kept exactly as they are
+*.cmd -text
+*.bat -text
+*.ps1 -text
+LaptopTransfer/README.txt -text
+# macOS and Linux need these
+*.sh text eol=lf
+*.command text eol=lf
