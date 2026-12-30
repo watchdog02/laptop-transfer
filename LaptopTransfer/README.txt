@@ -60,3 +60,7 @@ start and stop times and laptop specs, and has Start, Pause, Resume and Stop. It
 names, sizes, specs and error messages, never your files, pairing codes or passwords. If it goes
 offline the copy carries on. On the old laptop, P pauses, R resumes and Q stops. Pausing in the
 middle of a very large file sends that one file again from its start.
+
+SPEED: a small test file is sent first, and you see how long the transfer should take. On a slow connection
+fewer files are sent at once, and large files can carry on where they stopped if the connection allows it.
+A network cable from each laptop to the router is fastest, then the router's 5 GHz Wi-Fi.

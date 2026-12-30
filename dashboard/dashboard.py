@@ -5,7 +5,7 @@ Two listeners, on purpose:
   127.0.0.1:8787  the dashboard and its controls (this computer only)
   <LAN IP>:8788   what the laptops use: download the kit, report progress
 """
-import argparse, csv, hmac, io, json, os, re, secrets, shutil, socket, subprocess, sys, tempfile, threading, time, webbrowser, zipfile
+import argparse, base64, csv, hashlib, hmac, io, json, os, re, secrets, shutil, socket, subprocess, sys, tempfile, threading, time, webbrowser, zipfile
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,10 +13,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 KIT = HERE.parent / 'LaptopTransfer'
 KIT_NAME = 'LaptopTransfer-v4.zip'
+WINDOW_KIT = HERE.parent / 'LaptopTransferWindow'       # the version with a window, at <address>/window
+WINDOW_KIT_NAME = 'LaptopTransferWindow-v6.zip'
+CODE = ('.cmd', '.ps1', '.txt', '.html')
+BUSY = {'copying', 'paused', 'verifying', 'sending'}     # the new laptop must not restart while the old one does this
 MAX_BODY = 256 * 1024
 STATES = {'setup', 'measuring', 'ready', 'copying', 'paused', 'verifying', 'sending', 'waiting',
           'arrived', 'moving', 'done', 'stopped', 'failed', 'closed'}
 FINAL = {'done', 'stopped', 'failed', 'closed'}
+OVER = {'done', 'closed'}                  # nothing left to update: the window is finishing or gone
 ALLOWED = {'start': {'ready'}, 'pause': {'copying'}, 'resume': {'paused'}, 'stop': {'ready', 'copying', 'paused'}}
 SAMPLE_FIELDS = ['time', 'state', 'pass', 'folder', 'done_bytes', 'total_bytes', 'done_gb', 'done_files',
                  'total_files', 'rate_bytes_per_s', 'rate_mb_per_s']
@@ -67,6 +72,15 @@ class Store:
             fd = os.open(cfg, os.O_WRONLY | os.O_CREAT, 0o600)
             with os.fdopen(fd, 'w') as f:
                 json.dump(self.config, f)
+        if 'update_key' not in self.config:
+            # Signs updates. It goes to the laptops inside the download and is never sent again.
+            self.config['update_key'] = secrets.token_hex(32)
+            tmp = root / 'config.tmp'
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                json.dump(self.config, f)
+            os.replace(tmp, cfg)
+        self.update = None
 
     # ---- files ----
     def folder(self, name):
@@ -162,7 +176,7 @@ class Store:
             before = self.agents.get(role, {})
             # Judge "changed" per run, so a rerun logs its first state again.
             changed = before.get('state') != state or before.get('session') != sid
-            self.agents[role] = {'state': state, 'seen': now, 'ip': ip, 'specs': specs, 'mode': mode, 'progress': prog, 'session': sid}
+            self.agents[role] = {'kit': int(number(body.get('Kit'))), 'update_error': text(body.get('UpdateError'), 300), 'state': state, 'seen': now, 'ip': ip, 'specs': specs, 'mode': mode, 'progress': prog, 'session': sid}
             s = self.current
             if s and specs:
                 s['laptops'][role] = specs
@@ -176,7 +190,7 @@ class Store:
                 self.track(s, state, prog, before if before.get('session') == sid else {}, now)
             if s and (changed or notes or now - getattr(self, 'saved', 0) > 10):
                 self.save()
-            return {'Id': self.command['id'], 'Command': self.command['name'] if role == 'old' else ''}
+            return {'Id': self.command['id'], 'Command': self.command['name'] if role == 'old' else '', 'Update': self.offer(role)}
 
     def track(self, s, state, prog, before, now):
         # The saved summary fills in for "before" when the dashboard was restarted mid-transfer.
@@ -211,6 +225,41 @@ class Store:
                 'done_files': int(prog['DoneFiles']), 'total_files': int(prog['TotalFiles']),
                 'rate_bytes_per_s': int(rate), 'rate_mb_per_s': round(rate / 1024**2, 2)})
 
+    # ---- updates ----
+    def offer(self, role):
+        u, a, old = self.update, self.agents[role], self.agents.get('old')
+        if not u or not a['kit'] or a['kit'] >= u['version']:
+            return None
+        if role == 'new' and old and old['state'] in BUSY and time.time() - old['seen'] < 60:
+            return None                        # restarting the receiver would cut off the copy
+        return {'Id': u['id'], 'Version': u['version']}
+
+    def push(self):
+        with self.lock:
+            data = build_update(self.config['update_key'])
+            version = kit_version()
+            ready = [r for r, a in self.agents.items() if 0 < a['kit'] < version and time.time() - a['seen'] < 60 and a['state'] not in OVER]
+            if not ready:
+                return False
+            self.update = {'id': max(int(time.time() * 1000), (self.update or {'id': 0})['id'] + 1), 'version': version, 'data': data}
+            for r in ready:
+                self.agents[r]['update_error'] = ''
+            self.event('dashboard', '', 'Dashboard: update sent to ' + ' and '.join(f'the {r} laptop' for r in sorted(ready, reverse=True)))
+            return True
+
+    def download_update(self, body):
+        if not hmac.compare_digest(str(body.get('Token', '')).encode(), self.config['token'].encode()):
+            return None
+        with self.lock:
+            return self.update['data'] if self.update and body.get('Id') == self.update['id'] else None
+
+    def update_status(self, a, version):
+        if not a['kit']:
+            return 'manual'
+        if self.update and a['kit'] < self.update['version'] and a['state'] not in OVER:
+            return 'failed' if a['update_error'] else 'waiting'
+        return 'current' if a['kit'] >= version else 'available'
+
     # ---- dashboard ----
     def control(self, name):
         with self.lock:
@@ -226,10 +275,11 @@ class Store:
     def state(self, download):
         with self.lock:
             now = time.time()
-            agents = {r: {'state': a['state'], 'age': now - a['seen'], 'ip': a['ip'], 'specs': a['specs'], 'mode': a['mode'],
+            version = kit_version()
+            agents = {r: {'kit': a['kit'], 'update': self.update_status(a, version), 'update_error': a['update_error'], 'state': a['state'], 'age': now - a['seen'], 'ip': a['ip'], 'specs': a['specs'], 'mode': a['mode'],
                           'folder': a['progress']['Folder'], 'rate': a['progress']['Rate'], 'free': a['progress']['FreeBytes']}
                       for r, a in self.agents.items()}
-            return {'now': now, 'demo': self.demo, 'agents': agents, 'session': self.current, 'pending': self.command['name'], 'download': download,
+            return {'now': now, 'version': version, 'demo': self.demo, 'agents': agents, 'session': self.current, 'pending': self.command['name'], 'download': download,
                     'points': thin(self.points), 'events': self.events[-300:]}
 
 
@@ -240,15 +290,33 @@ def thin(points, limit=600):
     return [points[int(i * step)] for i in range(limit - 1)] + [points[-1]]
 
 
-def build_kit(config, urls):
+def kit_files(kit):
+    return [p for p in sorted(kit.iterdir()) if p.is_file() and p.suffix in CODE]
+
+
+def kit_version(kit=WINDOW_KIT):
+    """The time of the newest change, so any edit makes a newer version."""
+    return int(max(p.stat().st_mtime for p in kit_files(kit)))
+
+
+def build_update(key):
+    """The program files only, never the settings. Signed, because the laptops run them as administrator."""
+    data = json.dumps({'Version': kit_version(), 'Files': [{'Name': p.name, 'Data': base64.b64encode(p.read_bytes()).decode()} for p in kit_files(WINDOW_KIT)]}).encode()
+    return hmac.new(key.encode(), data, hashlib.sha256).hexdigest().encode() + b'\n' + data
+
+
+def build_kit(config, urls, kit=KIT):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
-        for p in sorted(KIT.iterdir()):
-            if p.is_file() and p.suffix in ('.cmd', '.ps1', '.txt'):
-                z.write(p, 'LaptopTransfer/' + p.name)
+        for p in kit_files(kit):
+            z.write(p, f'{kit.name}/{p.name}')
         if (KIT / 'laptops.json').exists():
-            z.write(KIT / 'laptops.json', 'LaptopTransfer/laptops.json')
-        z.writestr('LaptopTransfer/dashboard.json', json.dumps({'Urls': urls, 'Token': config['token']}))
+            z.write(KIT / 'laptops.json', f'{kit.name}/laptops.json')
+        link = {'Urls': urls, 'Token': config['token']}
+        if kit == WINDOW_KIT:
+            link['UpdateKey'] = config['update_key']
+            z.writestr(f'{kit.name}/version.json', json.dumps({'Version': kit_version()}))
+        z.writestr(f'{kit.name}/dashboard.json', json.dumps(link))
     return buf.getvalue()
 
 
@@ -292,15 +360,24 @@ class Base(BaseHTTPRequestHandler):
 
 class LaptopHandler(Base):
     def do_GET(self):
-        code = self.path.strip('/').lower().encode()
+        code, _, version = self.path.strip('/').lower().partition('/')
+        code = code.encode()
         if not hmac.compare_digest(code, self.server.store.config['code'].encode()):
             time.sleep(0.5)
             return self.send(404, b'Not found. Check the address shown on the dashboard.', 'text/plain')
-        self.send(200, build_kit(self.server.store.config, self.server.urls), 'application/zip',
-                  {'Content-Disposition': f'attachment; filename="{KIT_NAME}"'})
+        if version not in ('', 'window'):
+            return self.send(404, b'Not found. Check the address shown on the dashboard.', 'text/plain')
+        kit, name = (WINDOW_KIT, WINDOW_KIT_NAME) if version else (KIT, KIT_NAME)
+        self.send(200, build_kit(self.server.store.config, self.server.urls, kit), 'application/zip',
+                  {'Content-Disposition': f'attachment; filename="{name}"'})
 
     def do_POST(self):
-        body = self.body() if self.path == '/api/report' else None
+        body = self.body() if self.path in ('/api/report', '/api/update') else None
+        if body and self.path == '/api/update':
+            data = self.server.store.download_update(body)
+            if data:
+                return self.send(200, data, 'application/octet-stream')
+            body = None
         reply = self.server.store.report(body, self.client_address[0]) if body else None
         if reply is None:
             time.sleep(0.5)
@@ -345,6 +422,9 @@ class DashboardHandler(Base):
         if not self.local() or self.headers.get('X-Dashboard') != '1':
             return self.send(403, {'error': 'refused'})
         body = self.body()
+        if self.path == '/api/push':
+            ok = self.server.store.push()
+            return self.send(200 if ok else 409, {'ok': ok})
         if self.path != '/api/control' or not body:
             return self.send(404, {'error': 'not found'})
         ok = self.server.store.control(str(body.get('command')))

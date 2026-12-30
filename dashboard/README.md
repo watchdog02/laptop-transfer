@@ -32,3 +32,12 @@ Each transfer gets a folder in `dashboard/data/history/`:
 Sizes use 1 GB = 1024 MB, the same as Windows. The live rate is read from the old laptop's network card, so it includes other traffic it sends.
 
 `dashboard/data/config.json` holds the token. Delete it to issue a new one; laptops then need a fresh download.
+
+## The window version and updates
+
+`<download address>/window` serves the version with a window (`LaptopTransferWindow/`). While its windows are open on the laptops, **Update the laptops** on the dashboard sends them the current contents of that folder.
+
+- The new laptop does not restart while the old one is copying. The old laptop only updates on a screen that is waiting for a click.
+- Updates are signed (HMAC-SHA256) with a key from `data/config.json` that travels only inside the download. Laptops refuse anything unsigned, altered, or not newer.
+- If a new version does not start, the laptop puts the previous one back and the dashboard says so.
+- The download itself is plain HTTP on your local network, so only use it on a network you trust.

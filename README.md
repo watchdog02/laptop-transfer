@@ -18,13 +18,38 @@ You need Python 3.8 or later. The demo simulates both laptops, so you can press 
 Both laptops need Windows 10 or 11, an administrator account, and the same network as the dashboard computer.
 
 1. Start the dashboard: double-click `Open Dashboard.command` (macOS) or `Open Dashboard.bat` (Windows), or run `./open-dashboard.sh` (Linux).
-2. Open the address it shows on both laptops, then extract the zip that downloads.
-3. On the **new** laptop, double-click `START` and type `new`. It shows its name and a pairing code.
-4. On the **old** laptop, double-click `START`, type `old`, and enter that name and code.
-5. Press **Start** on the dashboard.
-6. When the old laptop is done, answer the prompt on the new one to move the files into place.
+2. On both laptops, open the address it shows **with `/window` added to the end**, then extract the zip that downloads.
+3. On the **new** laptop, double-click `START` and choose **Get ready**. It shows its name and a pairing code.
+4. On the **old** laptop, double-click `START` and enter that name and code.
+5. On the old laptop, tick the files, Windows settings and passwords to move, then press **Start transfer**.
+6. When everything has arrived, choose what to put in place on the new laptop and press **Finish setup**.
 
-To go without the dashboard, copy the `LaptopTransfer` folder to both laptops and begin at step 3. [The kit's instructions](LaptopTransfer/README.txt) cover settings, passwords and what is not copied.
+To go without the dashboard, copy the `LaptopTransferWindow` folder to both laptops and begin at step 3. [Its instructions](LaptopTransferWindow/README.txt) cover settings, passwords and what is not copied.
+
+### Two versions
+
+| Folder | Download address | What it is |
+|---|---|---|
+| `LaptopTransferWindow` | `<address>/window` | A window with choices, checks of both laptops, and updates sent from the dashboard |
+| `LaptopTransfer` | `<address>` | The original text version, started from the dashboard |
+
+Use the same version on both laptops.
+
+## What the window version adds
+
+- **Checks before you start.** Each laptop looks at its network, sharing, sign-in and power settings and says how to fix a problem. Then a small test file is sent between them.
+- **Choices.** Pick folders, Windows settings and passwords separately.
+- **Updates.** The dashboard can send a newer version to both laptops while they are connected. Updates are signed and never installed during a copy.
+
+Both versions also have:
+
+- **Clear counts.** For each folder: files found, already copied, left to copy, and only in the cloud.
+- **Slow connection help.** The measured speed gives an expected time, with a warning if it is slow. Fewer files are then sent at once, and files over 64 MB can resume if that mode is fast enough on your connection.
+- **Background reports.** A busy network does not hold up the copy or the dashboard's buttons.
+
+## Test a direct connection (experimental)
+
+`direct-test/DirectNetworkTest.cmd` compares the speed of your home network with a direct Wi-Fi link between the laptops. Run it on the new laptop. It has not been tried on real laptops yet.
 
 ## How it works
 
@@ -44,4 +69,6 @@ The dashboard and its controls open only on the computer running it. Laptops nee
 python3 -m unittest discover tests
 ```
 
-The dashboard tests use only the standard library. They have been run on macOS, but not yet on Windows or Linux. The laptop kit was tested with simulated Windows commands; its live progress and pausing have not yet been confirmed with the real `robocopy`. Try a small folder first, and check your files before you erase anything.
+The dashboard tests use only the standard library. They have been run on macOS, but not yet on Windows or Linux.
+
+The laptop kits are tested mainly with simulated Windows commands. The window version has also been used between two Windows 11 laptops for pairing, checks, folder counts and copying with live progress. Not yet confirmed on real Windows: pausing, installing an update, the slow connection changes, and resuming large files. Try a small folder first, and check your files before you erase anything.

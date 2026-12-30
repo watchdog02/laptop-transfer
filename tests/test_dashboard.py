@@ -1,6 +1,7 @@
 """Run with: python3 -m unittest discover tests   (Windows: py -3 -m unittest discover tests)"""
 import csv
 import ctypes
+import hmac
 import io
 import json
 import sys
@@ -71,6 +72,38 @@ class DashboardTest(unittest.TestCase):
         for name in ('START.cmd', 'APPS.cmd', 'SETTINGS.cmd', 'Transfer.ps1', 'README.txt'):
             self.assertIn('LaptopTransfer/' + name, names)
         self.assertEqual(linked['Token'], self.store.config['token'])
+
+    def test_window_kit_download(self):
+        code = self.store.config['code']
+        status, body = self.request(self.laptops, f'/{code}/window')
+        self.assertEqual(status, 200)
+        names = set(zipfile.ZipFile(io.BytesIO(body)).namelist())
+        wanted = {'START.cmd', 'Window.ps1', 'Engine.ps1', 'Screens.ps1', 'Checks.ps1', 'Update.ps1', 'version.json', 'window.html', 'README.txt', 'dashboard.json'}
+        self.assertLessEqual({'LaptopTransferWindow/' + n for n in wanted}, names)
+        self.assertEqual(self.request(self.laptops, f'/{code}/other')[0], 404)
+
+    def test_pushed_update(self):
+        now = dashboard.kit_version()
+        _, reply = self.report('setup', Kit=now - 5)
+        self.assertIsNone(reply['Update'])
+        self.report('waiting', Role='new', Kit=now - 5)
+        head = {'X-Dashboard': '1'}
+        self.assertEqual(self.request(self.dash, '/api/push', {'go': 1})[0], 403)
+        self.assertEqual(self.request(self.dash, '/api/push', {'go': 1}, head)[0], 200)
+        _, reply = self.report('setup', Kit=now - 5)
+        self.assertEqual(reply['Update']['Version'], now)
+        ask = {'Token': self.store.config['token'], 'Id': reply['Update']['Id']}
+        status, data = self.request(self.laptops, '/api/update', ask)
+        self.assertEqual(status, 200)
+        self.assertEqual(data[:64].decode(), hmac.new(self.store.config['update_key'].encode(), data[65:], 'sha256').hexdigest())
+        self.assertNotIn('dashboard.json', [f['Name'] for f in json.loads(data[65:])['Files']])
+        self.assertEqual(self.request(self.laptops, '/api/update', dict(ask, Token='wrong'))[0], 403)
+        # The receiver is left alone while the old laptop copies, and an updated laptop is not asked again.
+        self.report('copying', Kit=now - 5)
+        self.assertIsNone(self.report('waiting', Role='new', Kit=now - 5)[1]['Update'])
+        self.assertIsNone(self.report('setup', Kit=now)[1]['Update'])
+        agents = self.store.state('')['agents']
+        self.assertEqual((agents['old']['update'], agents['new']['update']), ('current', 'waiting'))
 
     def test_refuses_strangers(self):
         self.assertEqual(self.request(self.laptops, '/wrong')[0], 404)

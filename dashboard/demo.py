@@ -45,7 +45,7 @@ def transfer(store, step):
     new.report('waiting')
     total, files = sum(f[1] for f in FOLDERS), sum(f[2] for f in FOLDERS)
     old.progress = {'DoneBytes': 0, 'TotalBytes': total, 'DoneFiles': 0, 'TotalFiles': files, 'Rate': 0, 'Folder': '', 'Pass': 1}
-    old.report('measuring', *[f'Measured C:\\Users\\Example\\{name}: {n} files' for name, _, n in FOLDERS])
+    old.report('measuring', *[f'Checked C:\\Users\\Example\\{name}: {n} found, 0 already copied, {n} left to copy' for name, _, n in FOLDERS])
     command = old.report('ready')
     while command != 'start':
         if command == 'stop':

@@ -144,8 +144,15 @@ function Test-Smb([string]$Address) {
 
 # ---------- live progress and the dashboard ----------
 
+$FastLink = 30MB          # per second: a cable or very good Wi-Fi
+$SlowLink = 10MB          # per second: below this, say so before starting
+$LargeFile = [int64]64MB
+$script:LinkRate = [double]0      # 0 = not measured
+$script:LinkResume = $false
+
 $script:Dash = @{ Urls = @(); Token = ''; Online = $false; LastId = $null; Next = [DateTime]::MinValue; Role = ''; Mode = ''
-                  Session = ''; State = 'setup'; Command = ''; Specs = $null; Events = (New-Object System.Collections.ArrayList) }
+                  Session = ''; State = 'setup'; Command = ''; Specs = $null; Events = (New-Object System.Collections.ArrayList)
+                  Sending = $null; Fails = 0; Patience = 20 }
 $script:Prog = @{ DoneBytes = [int64]0; TotalBytes = [int64]0; DoneFiles = [int64]0; TotalFiles = [int64]0
                   Rate = [double]0; Folder = ''; Pass = 0; FreeBytes = [int64]0 }
 
@@ -168,6 +175,7 @@ function Connect-Dashboard([string]$Role) {
         $cfg = Get-Content -LiteralPath $DashFile -Raw -Encoding UTF8 | ConvertFrom-Json
         $script:Dash.Urls = @($cfg.Urls)
         $script:Dash.Token = [string]$cfg.Token
+        [System.Net.ServicePointManager]::Expect100Continue = $false      # saves a round trip on every report
         # Skip proxy detection, which can stall for seconds on a home network.
         [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
         $script:Dash.Role = $Role
@@ -182,8 +190,47 @@ function Connect-Dashboard([string]$Role) {
     } catch { Say "Dashboard is off: $($_.Exception.Message)" 'Yellow' }
 }
 
+function Read-Reply($Reply, [string]$Url, [int]$Count) {
+    $d = $script:Dash
+    $d.Online = $true
+    $d.Fails = 0
+    if ($Count -gt 0) { $d.Events.RemoveRange(0, [Math]::Min($Count, $d.Events.Count)) }
+    $d.Urls = @($Url) + @($d.Urls | Where-Object { $_ -ne $Url })
+    $d.Next = [DateTime]::UtcNow.AddSeconds(2)
+    if ($null -ne $d.LastId -and [int64]$Reply.Id -gt $d.LastId -and @('start', 'pause', 'resume', 'stop') -contains $Reply.Command) {
+        $d.Command = [string]$Reply.Command
+    }
+    $d.LastId = [int64]$Reply.Id
+}
+
+function Complete-Report([int]$Wait) {
+    # Picks up the answer to a report sent in the background. Returns whether none is under way any more.
+    $d = $script:Dash
+    $s = $d.Sending
+    if (-not $s) { return $true }
+    if ($Wait -gt 0) { try { [void]$s.Task.Wait($Wait) } catch { } }
+    if (-not $s.Task.IsCompleted) {
+        if ($Wait -le 0 -and ([DateTime]::UtcNow - $s.At).TotalSeconds -lt $d.Patience) { return $false }
+        $s.Client.CancelAsync()
+    }
+    $d.Sending = $null
+    $ok = $false
+    if ("$($s.Task.Status)" -eq 'RanToCompletion') {
+        try { Read-Reply ([System.Text.Encoding]::UTF8.GetString($s.Task.Result) | ConvertFrom-Json) $s.Url $s.Count; $ok = $true } catch { }
+    }
+    $s.Client.Dispose()
+    if (-not $ok -and $Wait -le 0) {
+        # Try the other address next. When none answers, leave it for a while.
+        $d.Urls = @($d.Urls | Where-Object { $_ -ne $s.Url }) + @($s.Url)
+        $d.Fails++
+        if ($d.Fails -ge $d.Urls.Count) { $d.Fails = 0; $d.Online = $false; $d.Next = [DateTime]::UtcNow.AddSeconds(15) }
+    }
+    return $true
+}
+
 function Send-Report {
-    # Never throws and never blocks the copy: the dashboard is a convenience.
+    # Never throws. Routine reports go out in the background, so a busy network cannot hold up the copy or the
+    # buttons. A change of state or a note is sent at once and waits a few seconds for the answer.
     param([string]$State, [string]$Note)
     $d = $script:Dash
     $now = [DateTime]::UtcNow
@@ -191,21 +238,27 @@ function Send-Report {
     if ($State) { $d.State = $State }
     if ($d.Urls.Count -eq 0) { return }
     if ($Note -and $d.Events.Count -lt 200) { [void]$d.Events.Add(@{ At = $now.ToString('o'); Text = $Note }) }
+    if ($force) { [void](Complete-Report 4000) } elseif (-not (Complete-Report 0)) { return }
     if ($now -lt $d.Next -and -not ($force -and $d.Online)) { return }
     $body = @{ Token = $d.Token; Role = $d.Role; Mode = $d.Mode; Session = $d.Session; State = $d.State
                Progress = $script:Prog; Specs = $d.Specs; Events = @($d.Events) }
     $json = [System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $body -Depth 5 -Compress))
+    $count = $d.Events.Count
+    if (-not $force) {
+        $client = $null
+        try {
+            $url = @($d.Urls)[0]
+            $client = New-Object System.Net.WebClient
+            $client.Proxy = $null
+            $client.Headers['Content-Type'] = 'application/json'
+            $d.Sending = @{ Client = $client; Url = $url; Count = $count; At = $now; Task = $client.UploadDataTaskAsync([Uri]"$url/api/report", 'POST', $json) }
+        } catch { if ($client) { $client.Dispose() }; $d.Sending = $null; $d.Next = $now.AddSeconds(15) }
+        return
+    }
     foreach ($url in @($d.Urls)) {
         try {
-            $r = Invoke-RestMethod -Uri "$url/api/report" -Method Post -Body $json -ContentType 'application/json' -TimeoutSec 3
-            $d.Online = $true
-            $d.Events.Clear()
-            $d.Urls = @($url) + @($d.Urls | Where-Object { $_ -ne $url })
-            $d.Next = [DateTime]::UtcNow.AddSeconds(2)
-            if ($null -ne $d.LastId -and [int64]$r.Id -gt $d.LastId -and @('start', 'pause', 'resume', 'stop') -contains $r.Command) {
-                $d.Command = [string]$r.Command
-            }
-            $d.LastId = [int64]$r.Id
+            $r = Invoke-RestMethod -Uri "$url/api/report" -Method Post -Body $json -ContentType 'application/json' -TimeoutSec 8
+            Read-Reply $r $url $count
             return
         } catch { }
     }
@@ -305,16 +358,69 @@ function Start-Robocopy([string[]]$CopyArgs) {
     return [System.Diagnostics.Process]::Start($info)
 }
 
+function Measure-Link([string]$Root) {
+    # Sends a real 16 MB file with made-up content and compares it byte for byte. Then sends it again in
+    # robocopy's resume mode, which is much slower on some connections, to see whether it is worth using here.
+    $bytes = New-Object byte[] (16MB)
+    (New-Object Random).NextBytes($bytes)
+    $id = [guid]::NewGuid().ToString('N')
+    $from = Join-Path $env:TEMP "link-test-$id"
+    $to = Join-Path $Root "_link-test-$id"
+    try {
+        [void](New-Item -ItemType Directory -Path $from, $to)
+        [System.IO.File]::WriteAllBytes((Join-Path $from 'test.tmp'), $bytes)
+        $w = [System.Diagnostics.Stopwatch]::StartNew()
+        Copy-Item -LiteralPath (Join-Path $from 'test.tmp') -Destination (Join-Path $to 'test.tmp') -Force
+        $rate = $bytes.Length / [Math]::Max($w.Elapsed.TotalSeconds, 0.001)
+        $same = (Get-FileHash -LiteralPath (Join-Path $from 'test.tmp')).Hash -eq (Get-FileHash -LiteralPath (Join-Path $to 'test.tmp')).Hash
+        $resume = $false
+        if ($same -and $rate -lt $FastLink) {
+            try {
+                Remove-Item -LiteralPath (Join-Path $to 'test.tmp') -Force
+                $w.Restart()
+                & robocopy.exe $from $to 'test.tmp' /Z /R:0 /W:0 /NP /NFL /NDL /NJH /NJS | Out-Null
+                $code = $LASTEXITCODE
+                $resume = $code -lt 8 -and ($bytes.Length / [Math]::Max($w.Elapsed.TotalSeconds, 0.001)) -ge 0.7 * $rate
+            } catch { }
+        }
+        return [pscustomobject]@{ Rate = [double]$rate; Same = $same; Resume = $resume }
+    } finally { Remove-Item -LiteralPath $from, $to -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Format-Duration([double]$Seconds) {
+    if ($Seconds -ge 5400) { return ('{0:N1} hours' -f ($Seconds / 3600)) }
+    if ($Seconds -ge 90) { return ('{0:N0} minutes' -f [Math]::Ceiling($Seconds / 60)) }
+    return 'a minute or two'
+}
+
+function Get-CopySteps($Job) {
+    # How robocopy is run for one folder. A fast connection takes 16 files at once. A slow one is only made
+    # slower by that, so there large files go few at a time, after the small ones, and can resume if interrupted.
+    $rate = [double]$script:LinkRate
+    if ($rate -ge $FastLink) { return , @('/MT:16') }
+    $small = 8; $large = 2
+    if ($rate -ge $SlowLink) { $small = 16; $large = 4 }
+    $steps = @(, @("/MAX:$($LargeFile - 1)", "/MT:$small"))
+    # Nothing large can be waiting if the whole folder is smaller than one large file. Later passes always look.
+    $counted = -not ($Job.PSObject.Properties['Found'] -and $Job.Found -lt 0)
+    if ($counted -and $Job.Bytes -lt $LargeFile -and $script:Prog.Pass -le 1) { return $steps }
+    $last = @("/MIN:$LargeFile", "/MT:$large")
+    if ($script:LinkResume) { $last += '/Z' }
+    return $steps + , $last
+}
+
 function Invoke-MonitoredCopy($Job, $AllJobs, [string]$Dest, $Meter) {
     # Pause and Stop end robocopy; it skips finished files when it starts again.
     $base = Get-SendArgs $Job $AllJobs $Dest
     $script:Prog.Folder = $Job.Src
-    while ($true) {
+    $steps = @(Get-CopySteps $Job)
+    $at = 0
+    while ($at -lt $steps.Count) {
         $startBytes = $Job.DoneBytes
         $startFiles = $Job.DoneFiles
         $script:LogNumber++
         $log = Join-Path $LogDir ('{0}-{1:000}.log' -f $script:LogStamp, $script:LogNumber)
-        $proc = Start-Robocopy ($base + @('/XA:O', '/R:3', '/W:5', '/MT:16', '/NP', '/NDL', '/NJH', '/BYTES', "/UNILOG:$log"))
+        $proc = Start-Robocopy ($base + $steps[$at] + @('/XA:O', '/R:3', '/W:5', '/NP', '/NDL', '/NJH', '/BYTES', "/UNILOG:$log"))
         $reader = $null
         $rest = ''
         $logBytes = [int64]0
@@ -360,12 +466,7 @@ function Invoke-MonitoredCopy($Job, $AllJobs, [string]$Dest, $Meter) {
             if ($reader) { $reader.Dispose() }
             Write-Host ''
         }
-        if ($command -ne 'pause' -and $command -ne 'stop') {
-            $Job.DoneBytes = $Job.Bytes
-            $Job.DoneFiles = $Job.Files
-            Update-Totals $AllJobs
-            return $true
-        }
+        if ($command -ne 'pause' -and $command -ne 'stop') { $at++; continue }
         $script:Prog.Rate = [double]0
         $Meter.Points.Clear()
         if ($command -eq 'stop') { return $false }
@@ -381,6 +482,10 @@ function Invoke-MonitoredCopy($Job, $AllJobs, [string]$Dest, $Meter) {
         try { Set-JobPending $Job (Measure-Pending ($base + '/XA:O')) } catch { }
         Update-Totals $AllJobs
     }
+    $Job.DoneBytes = $Job.Bytes
+    $Job.DoneFiles = $Job.Files
+    Update-Totals $AllJobs
+    return $true
 }
 
 # ---------- OLD laptop: send ----------
@@ -458,6 +563,29 @@ function Measure-Pending([string[]]$BaseArgs) {
     }
     if ($rows.Count -lt 3) { throw 'Could not read the robocopy summary.' }
     return [pscustomobject]@{ Files = $rows[1][0] + $rows[1][1]; Bytes = $rows[2][0]; DirsFailed = $rows[0][1] }
+}
+
+function Measure-Folder($Job, $AllJobs, [string]$Dest) {
+    # What is in the folder, not only what is missing on the new laptop. Found is -1 if it could not be counted.
+    $m = Measure-Pending ((Get-SendArgs $Job $AllJobs $Dest) + '/XA:O')
+    $found = [int64]-1; $cloud = [int64]0; $already = [int64]0
+    try {
+        # Compared with a folder that does not exist, every file counts. A dry run never creates it.
+        $all = Get-SendArgs $Job $AllJobs "$env:SystemDrive\LaptopTransfer-does-not-exist"
+        $cloud = (Measure-Pending ($all + '/IA:O')).Files
+        $found = (Measure-Pending $all).Files
+        $already = [Math]::Max([int64]0, $found - $cloud - $m.Files)
+    } catch { $found = [int64]-1; $cloud = [int64]0 }
+    return [pscustomobject]@{ Files = $m.Files; Bytes = $m.Bytes; Found = $found; Already = $already; Cloud = $cloud }
+}
+
+function Format-Counts($m) {
+    $left = "$($m.Files) left to copy ($(Format-Size $m.Bytes))"
+    if ($m.Found -lt 0) { return $left }
+    if ($m.Found -eq 0) { return 'no files in this folder' }
+    $text = "$($m.Found) found, $($m.Already) already copied, $left"
+    if ($m.Cloud -gt 0) { $text += ", $($m.Cloud) only in the cloud" }
+    return $text
 }
 
 function Find-NewLaptop {
@@ -866,27 +994,49 @@ function Invoke-OldLaptop {
         Remove-Item -LiteralPath "$root\_done.json" -Force -ErrorAction SilentlyContinue
 
         Say ''
-        Say 'Measuring what needs copying (this can take a few minutes)...' 'Cyan'
+        Say 'Testing the connection with a small made-up file...' 'Cyan'
+        try {
+            $l = Measure-Link $root
+            if (-not $l.Same) { throw 'The test file arrived damaged. Restart the router and both laptops, then run START again.' }
+            $script:LinkRate = $l.Rate
+            $script:LinkResume = $l.Resume
+            Say "Works, at about $(Format-Size $l.Rate)/s."
+            Send-Report -Note "Speed measured before copying: $(Format-Size $l.Rate)/s. Large files can resume: $(if ($l.Resume) { 'yes' } else { 'no' })"
+        } catch {
+            if ($_.Exception.Message -like 'The test file arrived damaged*') { throw }
+            Say "Could not measure the speed: $($_.Exception.Message)" 'Yellow'
+        }
+
+        Say 'Checking what is here and what still needs copying (this can take a few minutes)...' 'Cyan'
         Send-Report -State 'measuring'
         $total = [int64]0
         $files = [int64]0
+        $cloud = [int64]0
         foreach ($j in $jobs) {
-            $m = Measure-Pending ((Get-SendArgs $j $jobs "$root\$($j.Dest)") + '/XA:O')
+            $m = Measure-Folder $j $jobs "$root\$($j.Dest)"
+            $cloud += $m.Cloud
             $j.Bytes = $m.Bytes
             $j.Files = $m.Files
             $total += $m.Bytes
             $files += $m.Files
-            Send-Report -Note "Measured $($j.Src): $($m.Files) files, $(Format-Size $m.Bytes)"
-            Say ('  {0,-55} {1,9} files  {2,10}' -f $j.Src, $m.Files, (Format-Size $m.Bytes))
+            Send-Report -Note "Checked $($j.Src): $(Format-Counts $m)"
+            Say "  $($j.Src)"
+            Say "      $(Format-Counts $m)"
         }
-        $cloud = [int64]0
-        foreach ($j in $jobs) { $cloud += (Measure-Pending ((Get-SendArgs $j $jobs "$root\$($j.Dest)") + '/IA:O')).Files }
         if ($cloud -gt 0) {
             Say "  $cloud files exist only in the cloud (OneDrive etc.) and are skipped; sign in on the new laptop to get them." 'Yellow'
         }
         $free = [int64](Get-Content -LiteralPath "$root\_info.json" -Raw | ConvertFrom-Json).FreeBytes
         Say ''
         Say "To copy: $(Format-Size $total).  Free on the new laptop: $(Format-Size $free)." 'Cyan'
+        if ($script:LinkRate -gt 0 -and $total -gt 0) {
+            $seconds = $total / $script:LinkRate
+            Say "Expected time at the speed just measured: about $(Format-Duration $seconds)." 'Cyan'
+            if ($script:LinkRate -lt $SlowLink -and $seconds -gt 1800) {
+                Say 'This connection is slow. A network cable from each laptop to the router, or its 5 GHz Wi-Fi, is usually much faster.' 'Yellow'
+                Say 'To switch, cancel here, change the connection on both laptops, and run START again.' 'Yellow'
+            }
+        }
         if ($total + 10GB -gt $free) { throw 'Not enough free space on the new laptop (10 GB is kept spare). Free some up, then run START again.' }
         $script:Prog.TotalBytes = $total
         $script:Prog.TotalFiles = $files

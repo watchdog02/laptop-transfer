@@ -67,6 +67,13 @@ td,th{padding:7px 12px 7px 0;border-bottom:1px solid var(--grid);vertical-align:
 <p class="notice" id="demo" hidden>Demo: the laptops, files and rates below are simulated.</p>
 <p class="notice" id="notice" hidden></p>
 
+<section id="updates" hidden>
+  <h2>Laptop software</h2>
+  <div id="kits"></div>
+  <div class="sub" id="updateNote"></div>
+  <p id="pushRow"><button class="primary" id="push">Update the laptops</button></p>
+</section>
+
 <section id="setup" hidden>
   <h2>Connect the laptops</h2>
   <div>On both laptops, open this address in a browser. It downloads the transfer kit.</div>
@@ -127,7 +134,7 @@ function pairs(box, list, cls) {
 function laptop(box, specs, agent) {
   if (!specs || !specs.Name) { box.replaceChildren(el('p', 'Not connected yet.', 'empty')); return; }
   const rows = [['Name', specs.Name]];
-  if (agent) rows.push(['Status', LABEL[agent.state] + (agent.age > 20 && !FINAL.includes(agent.state) ? `, last heard ${span(agent.age)} ago` : '')], ['Address', agent.ip]);
+  if (agent) rows.push(['Status', label(agent) + (agent.age > 20 && !FINAL.includes(agent.state) ? `, last heard ${span(agent.age)} ago` : '')], ['Address', agent.ip]);
   if (specs.Model) rows.push(['Model', specs.Model]);
   if (specs.Windows) rows.push(['Windows', specs.Windows]);
   if (specs.Processor) rows.push(['Processor', specs.Processor + (specs.Cores ? `, ${specs.Cores} cores` : '')]);
@@ -170,9 +177,9 @@ function render() {
   const s = v.session, agents = past ? {} : live.agents, old = agents.old, state = s ? s.state : null;
   const quiet = old && old.age > 20 && !FINAL.includes(old.state);
   $('live').hidden = !past; $('controls').hidden = !!past || !old;
-  for (const b of $('controls').children) { const c = b.dataset.cmd, ok = old && CAN[c].includes(old.state) && old.age < 60 && !live.pending; b.disabled = !ok; b.hidden = c === 'start' ? !['setup', 'measuring', 'ready'].includes(old && old.state) : c === 'resume' ? (old && old.state) !== 'paused' : c === 'pause' ? ['setup', 'measuring', 'ready', 'paused'].includes(old && old.state) : false; }
+  for (const b of $('controls').children) { const c = b.dataset.cmd, ok = old && CAN[c].includes(old.state) && old.age < 60 && !live.pending; b.disabled = !ok; b.hidden = c === 'start' ? !!(old && old.kit) || !['setup', 'measuring', 'ready'].includes(old && old.state) : c === 'resume' ? (old && old.state) !== 'paused' : c === 'pause' ? ['setup', 'measuring', 'ready', 'paused'].includes(old && old.state) : false; }
   if (old && (FINAL.includes(old.state) || old.mode !== 'Files')) $('controls').hidden = true;
-  const now = past ? 'Past transfer, ' + LABEL[state].toLowerCase() : live.pending ? {start: 'Starting', pause: 'Pausing', resume: 'Resuming', stop: 'Stopping'}[live.pending] : quiet ? `No update from the old laptop for ${span(old.age)}` : old ? LABEL[old.state] : agents.new ? LABEL[agents.new.state] : 'No laptops connected';
+  const now = past ? 'Past transfer, ' + LABEL[state].toLowerCase() : live.pending ? {start: 'Starting', pause: 'Pausing', resume: 'Resuming', stop: 'Stopping'}[live.pending] : quiet ? `No update from the old laptop for ${span(old.age)}` : old ? label(old) : agents.new ? LABEL[agents.new.state] : 'No laptops connected';
   if ($('status').textContent !== now) $('status').textContent = now;
   $('dot').className = 'dot ' + (quiet ? 'warn' : TONE[old || past ? state : agents.new && agents.new.state] || '');
   const n = agents.new, note = quiet ? 'The copy keeps running if only this computer lost contact. Check the window on the old laptop.' : state === 'done' && n && n.state !== 'done' && !past ? 'The old laptop has finished. Answer the prompt on the new laptop to move the files into place.' : state === 'stopped' && !past ? 'Files already copied stay on the new laptop. Run START on the old laptop to carry on.' : '';
@@ -189,9 +196,21 @@ function render() {
     $('amount').textContent = `${size(s.done_bytes)} of ${size(s.total_bytes)}`; $('folder').textContent = old && running ? old.folder : '';
     pairs($('stats'), [['Started', clock(s.started)], ['Stopped', s.stopped ? clock(s.stopped) : s.started ? 'Still running' : 'Not yet'], ['Copying time', span(s.active_seconds)], ['Paused time', span(s.paused_seconds)], ['Files', `${count(s.done_files)} of ${count(s.total_files)}`], ['Average rate', size(s.average_rate) + '/s'], ['Peak rate', size(s.peak_rate) + '/s']], 'stats');
   }
+  updates(agents);
   draw(v.points);
   const lap = s ? s.laptops : {}; laptop($('old'), old ? old.specs : lap.old, old); laptop($('new'), n ? n.specs : lap.new, n);
   if (!table($('events'), ['Time', 'From', 'What happened'], v.events.slice().reverse().map(e => [new Date(e.time).toLocaleTimeString(), {old: 'Old laptop', new: 'New laptop', dashboard: 'Dashboard'}[e.laptop] || e.laptop, e.text]))) $('events').replaceChildren(el('p', 'Nothing yet.', 'empty'));
+}
+// The window version is started on the old laptop, so while it is choosing there is nothing to start from here.
+const label = a => a.kit && a.state === 'measuring' ? 'Choosing what to move on the old laptop' : LABEL[a.state];
+const UPDATE = {current: 'Up to date', available: 'Update available', waiting: 'Update sent. It installs when this laptop is not copying', manual: 'Too old to update from here. Download it once more on this laptop'};
+function updates(agents) {
+  const list = ['old', 'new'].filter(r => agents[r]), all = list.map(r => agents[r]);
+  $('updates').hidden = !list.length || !!live.demo;
+  pairs($('kits'), list.map(r => [r === 'old' ? 'Old laptop' : 'New laptop', agents[r].update === 'failed' ? 'Update failed: ' + agents[r].update_error : UPDATE[agents[r].update]]), 'specs');
+  const can = all.some(a => ['available', 'failed'].includes(a.update) && a.age < 60 && !['done', 'closed'].includes(a.state));
+  $('pushRow').hidden = !can;
+  $('updateNote').textContent = can ? 'Each laptop restarts its window and keeps the pairing. A copy that is running is never interrupted.' : all.some(a => a.update === 'manual') ? 'Address for the download: ' + live.download + '/window' : '';
 }
 async function history() {
   const list = (await (await fetch('/api/sessions')).json()).filter(s => FINAL.includes(s.state) || !live.session || s.id !== live.session.id);
@@ -214,6 +233,7 @@ $('controls').onclick = async e => {
   if (c === 'stop' && !confirm('Stop this transfer? Files already copied stay on the new laptop, and you can carry on later.')) return;
   await fetch('/api/control', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Dashboard': '1'}, body: JSON.stringify({command: c})});
 };
+$('push').onclick = async () => { $('push').disabled = true; await fetch('/api/push', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Dashboard': '1'}, body: '{"go":1}'}); setTimeout(() => { $('push').disabled = false; }, 3000); };
 $('live').onclick = () => { past = null; render(); };
 addEventListener('resize', () => draw(shown));
 poll();

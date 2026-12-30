@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Laptop transfer</title>
+<style>
+:root{--bg:#f3f4f6;--card:#fff;--ink:#1c2430;--soft:#596474;--line:#dbdfe5;--sel:#e9eef6;--act:#1f5fbf;--on:#fff;--ok:#1c7a46;--warn:#8a5300;--warnbg:#fff4de;--bad:#b3261e;--badbg:#fdeceb;--track:#e4e8ee;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#15181d;--card:#1e2229;--ink:#e9ecf1;--soft:#a3adba;--line:#343a44;--sel:#2a3240;--act:#7fb0ff;--on:#0f1a2b;--ok:#6fd39b;--warn:#f0bf6a;--warnbg:#392d15;--bad:#ff9b92;--badbg:#3f2220;--track:#2f3540;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+[hidden]{display:none!important}
+.app{max-width:920px;margin:0 auto;padding:24px 20px 40px}
+header{display:flex;justify-content:space-between;align-items:baseline;gap:16px;margin-bottom:16px}
+h1{font-size:22px;font-weight:600;margin:0}h2{font-size:18px;font-weight:600;margin:0 0 6px}
+p{margin:0 0 12px}.soft{color:var(--soft)}.small{font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px}
+.pad{padding:22px 24px}
+button,input{font:inherit;color:inherit}
+button{padding:8px 16px;border:1px solid var(--line);border-radius:7px;background:var(--card);cursor:pointer}
+button:hover{background:var(--sel)}
+button.go{background:var(--act);border-color:var(--act);color:var(--on);font-weight:600}button.go:hover{filter:brightness(1.08)}
+button:disabled{opacity:.55;cursor:default}
+:focus-visible{outline:2px solid var(--act);outline-offset:2px}
+input[type=text]{width:100%;max-width:320px;padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:var(--bg)}
+input[type=checkbox]{width:17px;height:17px;margin:3px 0 0;accent-color:var(--act);flex:none}
+.field{margin-bottom:16px}.field label{display:block;font-weight:600;margin-bottom:4px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.foot{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;padding:14px 20px;border-top:1px solid var(--line);position:sticky;bottom:0;background:var(--card);border-radius:0 0 10px 10px}
+.split{display:grid;grid-template-columns:236px minmax(0,1fr);min-height:430px}
+.nav{border-right:1px solid var(--line);padding:12px}
+.sec{display:flex;gap:10px;padding:10px;border-radius:8px}.sec.on{background:var(--sel)}
+.sec button{flex:1;text-align:left;border:0;background:none;padding:0}.sec b{display:block;font-weight:600}
+.opt{display:flex;gap:11px;padding:9px 0;border-bottom:1px solid var(--line);cursor:pointer}.opt:last-child{border:0}
+.opt span{flex:1;min-width:0}.opt small{display:block;color:var(--soft);font-size:13px;overflow-wrap:anywhere}.opt em{font-style:normal;color:var(--soft);max-width:48%;text-align:right}
+.code{font:600 30px/1.3 Consolas,ui-monospace,monospace;letter-spacing:.04em}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 18px;margin:12px 0 16px}.kv dt{color:var(--soft)}.kv dd{margin:0}
+.track{height:10px;border-radius:5px;background:var(--track);overflow:hidden;margin:8px 0}.track div{height:100%;background:var(--act);width:0}
+.big{font-size:26px;font-weight:600}.ends{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.steps{list-style:none;margin:18px 0 0;padding:0}.steps li{display:flex;gap:10px;padding:7px 0;border-top:1px solid var(--line)}
+.steps i{font-style:normal;width:84px;color:var(--soft)}.steps .done i{color:var(--ok)}.steps .now i{color:var(--act);font-weight:600}.steps .problem i{color:var(--warn);font-weight:600}
+.steps span{flex:1}.steps small{color:var(--soft);overflow-wrap:anywhere}
+.box{border-radius:8px;padding:11px 14px;margin:0 0 14px}.err{background:var(--badbg);color:var(--bad)}.warn{background:var(--warnbg);color:var(--warn)}.good{background:var(--sel);color:var(--ok)}.steps .bad i{color:var(--bad);font-weight:600}
+.guide{border-top:1px solid var(--line);padding:12px 0}.guide code,.path{font-family:Consolas,ui-monospace,monospace;font-size:14px;overflow-wrap:anywhere}
+details{margin-top:16px}summary{cursor:pointer;color:var(--soft)}#log{margin:8px 0 0;padding:0;list-style:none;font-size:13px;max-height:220px;overflow:auto}#log li{padding:2px 0;overflow-wrap:anywhere}#log .w{color:var(--warn)}
+@media(max-width:640px){.split{grid-template-columns:minmax(0,1fr)}.nav{border-right:0;border-bottom:1px solid var(--line)}}
+</style></head>
+<body><div class="app">
+<header><h1 id="title">Laptop transfer</h1><span class="soft small" id="pc"></span></header>
+<div class="box err" id="gone" role="alert" hidden>The transfer program is not answering. If its black window is closed, run START again. Files already copied are kept.</div>
+<main id="main" class="card"><div class="pad">Starting...</div></main>
+<details id="more" hidden><summary>Details</summary><ul id="log"></ul></details>
+</div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const esc=t=>String(t??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const size=b=>b>=1073741824?(b/1073741824).toFixed(1)+' GB':b>0&&b<104858?Math.max(1,Math.round(b/1024))+' KB':(b/1048576).toFixed(1)+' MB';
+const plural=(n,w)=>Number(n).toLocaleString()+' '+w+(n==1?'':'s');
+const SETTINGS=[['wallpaper','Wallpaper'],['colors','Light or dark mode and accent color'],['taskbar','Taskbar and File Explorer options'],['input','Mouse, cursor and keyboard'],['accessibility','Accessibility'],['region','Region and date formats'],['preferences','App preferences','Office signatures and templates, VS Code, Notepad++, Windows Terminal'],['apps','App list with download links','Apps themselves cannot be copied. The new laptop gets a page of links.']];
+let S=null,shown='',sec='files',misses=0,kit=null,typed={};
+// What is ticked. Folder ticks start from the laptop's own suggestion.
+const pick={sections:{files:true,settings:true,passwords:true},files:{},settings:Object.fromEntries(SETTINGS.map(s=>[s[0],true])),wifi:true,browsers:{}};
+// After an update the page loads again. What was ticked or typed is put back once, then forgotten.
+try{const k=JSON.parse(sessionStorage.getItem('keep'));sessionStorage.removeItem('keep');if(k){for(const n in k.pick)Object.assign(pick[n]instanceof Object?pick[n]:{},k.pick[n]);pick.wifi=k.pick.wifi;sec=k.sec;typed=k.typed}}catch(e){}
+
+async function send(o,button){
+  if(button)button.disabled=true;
+  try{await fetch('do',{method:'POST',headers:{'X-Window':'1','Content-Type':'application/json'},body:JSON.stringify({...o,screen:S.screen})});}catch(e){}
+  if(button)setTimeout(()=>{button.disabled=false},1200);
+}
+const err=()=>'<div class="box err" id="err" role="alert"'+(S.error?'':' hidden')+'>'+esc(S.error)+'</div>';
+const page=(title,body,foot)=>'<div class="pad"><h2 tabindex="-1" id="head">'+title+'</h2>'+err()+body+'</div>'+(foot?'<div class="foot">'+foot+'</div>':'');
+const act=(name,label,go)=>'<button '+(go?'class="go" ':'')+'data-do="'+name+'">'+label+'</button>';
+const steps=p=>'<ul class="steps">'+p.map(x=>'<li class="'+esc(x.status)+'"><i>'+({wait:'Waiting',now:'Working',done:'Done',problem:'Check'}[x.status]||'')+'</i><span>'+esc(x.label)+(x.note?'<br><small>'+esc(x.note)+'</small>':'')+'</span></li>').join('')+'</ul>';
+
+const tickedFiles=()=>pick.sections.files?S.items.filter(i=>pick.files[i.id]):[];
+const tickedSettings=()=>pick.sections.settings?SETTINGS.map(s=>s[0]).filter(k=>pick.settings[k]):[];
+const tickedBrowsers=()=>pick.sections.passwords?S.browsers.filter(b=>pick.browsers[b.id]).map(b=>b.id):[];
+const wifi=()=>pick.sections.passwords&&pick.wifi;
+const total=()=>tickedFiles().reduce((a,i)=>a+i.bytes,0);
+const measuring=()=>tickedFiles().some(i=>!i.measured);
+function summary(k){
+  if(!pick.sections[k])return 'Not included';
+  if(k==='files'){const n=tickedFiles().length;return n?plural(n,'folder')+', '+(measuring()?'measuring...':size(total())):'Nothing ticked'}
+  const n=k==='settings'?tickedSettings().length:tickedBrowsers().length+(wifi()?1:0);
+  return n?n+' of '+(k==='settings'?SETTINGS.length:S.browsers.length+1)+' ticked':'Nothing ticked';
+}
+const option=(kind,key,label,on,note,right)=>'<label class="opt"><input type="checkbox" data-kind="'+kind+'" data-key="'+esc(key)+'"'+(on?' checked':'')+'><span>'+esc(label)+(note?'<small>'+esc(note)+'</small>':'')+'</span>'+(right!==undefined?'<em data-size="'+esc(key)+'">'+right+'</em>':'')+'</label>';
+const itemSize=i=>{
+  if(!i.measured)return 'Checking...';
+  const n=x=>x.toLocaleString(),left=i.files?size(i.bytes)+' to copy':'';
+  if(i.found<0)return left||'Could not count';
+  if(!i.found)return 'No files here';
+  return [left,i.already?(i.files||i.cloud?n(i.already)+' of '+n(i.found):'All '+n(i.found))+' already copied':'',i.cloud?n(i.cloud)+' only in the cloud':''].filter(Boolean).join(', ')
+};
+function panel(){
+  if(sec==='files')return '<h2>Files</h2><p class="soft">Copies are made. Nothing is removed from this laptop, and files already on the new one are skipped.</p>'+S.items.map(i=>option('files',i.id,i.label,pick.files[i.id],i.path===i.label?'':i.path,itemSize(i))).join('');
+  if(sec==='settings')return '<h2>Windows settings</h2><p class="soft">The new laptop backs up its own settings before these are applied.</p>'+SETTINGS.map(s=>option('settings',s[0],s[1],pick.settings[s[0]],s[2])).join('');
+  return '<h2>Passwords</h2><p class="soft">If your browser already syncs passwords, you can untick it: signing in on the new laptop is enough.</p>'+option('wifi','wifi','Wi-Fi networks and passwords',pick.wifi,'Copied automatically')+S.browsers.map(b=>option('browsers',b.id,b.label+' passwords',pick.browsers[b.id],'You export them from '+b.label+' when asked, near the end')).join('')+'<p class="soft small" style="margin-top:14px">Your Windows PIN, fingerprint and face sign-in cannot be moved. Set them up again on the new laptop.</p>';
+}
+const nav=()=>[['files','Files'],['settings','Windows settings'],['passwords','Passwords']].map(([k,l])=>'<div class="sec'+(k===sec?' on':'')+'"><input type="checkbox" data-kind="sections" data-key="'+k+'" aria-label="Include '+l+'"'+(pick.sections[k]?' checked':'')+'><button data-sec="'+k+'"'+(k===sec?' aria-current="true"':'')+'><b>'+l+'</b><span class="small soft" data-sum="'+k+'"></span></button></div>').join('');
+
+function bars(prog,copy,phases,idPrefix){
+  return '<div id="'+idPrefix+'files"><div class="ends"><span class="big" id="pct"></span><span id="rate"></span></div><div class="track" role="progressbar" aria-label="Files copied" aria-valuemin="0" aria-valuemax="100" id="bar"><div></div></div><div class="ends soft small"><span id="amount"></span><span id="left"></span></div><p class="small soft" id="folder" style="margin:8px 0 0;overflow-wrap:anywhere"></p></div><div id="steps">'+steps(phases)+'</div>';
+}
+function paintBars(p,copy,phases){
+  const has=phases.some(x=>x.k==='files');$('p-files').hidden=!has;
+  if(has&&p){
+    const f=phases.find(x=>x.k==='files'),done=f.status==='done',pct=done||!p.TotalBytes?(done?100:0):Math.min(100,Math.floor(100*p.DoneBytes/p.TotalBytes));
+    $('pct').textContent=pct+'%';$('bar').firstChild.style.width=pct+'%';$('bar').setAttribute('aria-valuenow',pct);
+    const active=copy==='copying'&&f.status==='now';
+    $('rate').textContent=active?size(p.Rate)+'/s':copy==='paused'?'Paused':copy==='verifying'?'Checking every file arrived':'';
+    $('amount').textContent=size(p.DoneBytes)+' of '+size(p.TotalBytes)+', '+Number(p.DoneFiles).toLocaleString()+' of '+plural(p.TotalFiles,'file');
+    const s=p.Rate>102400?(p.TotalBytes-p.DoneBytes)/p.Rate:0;
+    $('left').textContent=active&&s>0?'About '+(s>=3600?(s/3600).toFixed(1)+' hours':Math.max(1,Math.ceil(s/60))+' min')+' left':'';
+    $('folder').textContent=active&&p.Folder?'Now copying: '+p.Folder:'';
+  }
+  const h=steps(phases);if($('steps').dataset.h!==h){$('steps').innerHTML=h;$('steps').dataset.h=h}
+}
+const guide=(list,extra)=>list.map((g,i)=>'<div class="guide"><b>'+esc(g.label)+'</b><div class="row"><code>'+esc(g.address)+'</code><button data-copy="'+esc(g.address)+'">Copy address</button></div><div class="soft">'+esc(g.how)+(g.file?' Name it <b>'+esc(g.file)+'</b>.':'')+'</div></div>').join('');
+
+const WORD={now:'Checking',ok:'OK',warn:'Look',fail:'Fix this',unknown:'Not sure'};
+const checkRows=l=>'<ul class="steps">'+l.map(c=>'<li class="'+({ok:'done',warn:'problem',fail:'bad',now:'now'}[c.status]||'')+'"><i>'+(WORD[c.status]||'')+'</i><span>'+esc(c.label)+'<br><small>'+esc(c.note)+'</small>'+(c.fix?'<br>'+esc(c.fix):'')+(c.open?'<br><button data-do="settings" data-page="'+esc(c.open)+'" style="margin-top:6px">Open settings</button>':'')+'</span></li>').join('')+'</ul>';
+const checkPage=(title,intro)=>page(title,'<p class="soft">'+intro+'</p><p id="verdict" role="status"></p><div id="checks"></div>','<button data-do="recheck" id="recheck">Check again</button><button class="go" data-do="continue" id="cont">Continue</button>');
+const VIEWS={
+  check:()=>checkPage('Is this laptop ready?','This looks at your settings. It does not change them.'),
+  linkcheck:()=>checkPage('Do the laptops work together?','This sends a small made-up file to the new laptop and removes it again.'),
+  loading:()=>page('One moment...',''),
+  role:()=>page('Which laptop is this?','<p class="soft">This one is called '+esc(S.computer)+'.</p><div class="row">'+act('old','Old laptop, it sends')+act('new','New laptop, it receives')+'</div>'),
+  connect:()=>page('Connect to the new laptop','<p class="soft">Run START on the new laptop first. It shows the name and pairing code to type here.</p><form id="form"><div class="field"><label for="name">Computer name</label><input type="text" id="name" autocomplete="off" spellcheck="false" value="'+esc(S.name)+'"></div><div class="field"><label for="code">Pairing code</label><input type="text" id="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX"></div><div class="field" id="addr" hidden><label for="address">IP address shown on the new laptop</label><input type="text" id="address" autocomplete="off"></div><button class="go" id="connect">Connect</button></form>'),
+  choose:()=>'<div class="split"><div class="nav" id="nav">'+nav()+'</div><div class="pad">'+err()+'<div class="box warn" id="slow" role="status" hidden></div><div id="panel">'+panel()+'</div></div></div><div class="foot"><span class="soft" id="sum"></span><button class="go" id="start">Start transfer</button></div>',
+  copy:()=>page('Sending to '+esc(S.name),bars(S.prog,S.copy,S.phases,'p-'),'<span class="soft small">Started at '+esc(S.started)+'. Keep both laptops open and plugged in.</span><span class="row" id="ctl"><button data-do="pause" id="pause">Pause</button><button data-do="stop">Stop</button></span>'),
+  export:()=>page('Export your browser passwords','<p>In each browser, paste the address, export, and save the file in this folder:</p><div class="row"><span class="path"><b>'+esc(S.folder)+'</b></span><button data-copy="'+esc(S.folder)+'">Copy folder</button></div><p class="soft" style="margin-top:12px">Windows asks for your PIN or password first. The exported files are readable by anyone, so they are deleted from this laptop as soon as you continue.</p>'+guide(S.guide)+'<p id="found" role="status" style="margin-top:12px"></p>','<button data-do="skip">Skip passwords</button><button class="go" data-do="send" id="sendpw">Send passwords</button>'),
+  trouble:()=>S.trouble==='lost'?page('Lost contact with the new laptop','<p>Files already copied are safe. Check that the new laptop is awake, on the same Wi-Fi, and that its window is still open.</p>','<button data-do="stop">Stop here</button>'+act('retry','Try again',1)):page(plural(S.missing,'item')+' could not be copied','<p>This usually means a program has them open. Close your programs and try again.</p><p class="soft small">Logs: <span class="path">'+esc(S.logs)+'</span></p>','<span class="row"><button data-do="stop">Stop here</button><button data-do="finish">Continue without them</button></span>'+act('retry','Try again',1)),
+  stopped:()=>page('Stopped','<p>Files already copied stay on the new laptop. When you carry on, they are skipped.</p>',act('again','Carry on',1)),
+  sent:()=>page('Everything you chose was sent','<p>Nothing was removed from this laptop. <b>Finish on the new laptop.</b></p>'+steps(S.phases)+'<p class="soft" style="margin-top:16px">Check your files on the new laptop before you erase this one.</p>',act('close','Close',1)),
+  welcome:()=>page('Get this laptop ready to receive','<p>While it waits, this laptop uses a temporary account, a shared folder and a firewall rule, for your local network only. All three are removed at the end.</p><p class="soft">Keep it plugged in with the lid open.</p>',act('receive','Get ready',1)),
+  waiting:()=>S.remote?page('<span id="rhead"></span>','<div class="box warn" id="quiet" hidden>Nothing heard from the old laptop for a while. It may be busy or asleep. Check its window.</div><div id="rbars">'+bars(null,'',[],'p-')+'</div>','<span class="soft small">Pairing code '+esc(S.code)+'. Keep this window open.</span><span class="soft small" id="free"></span>'):page('Ready to receive','<p class="soft">Run START on the old laptop and type these in its window:</p><dl class="kv"><dt>Pairing code</dt><dd class="code">'+esc(S.code)+'</dd><dt>Computer name</dt><dd><b>'+esc(S.computer)+'</b></dd><dt>IP address</dt><dd>'+esc(S.ip)+'</dd></dl>','<span class="soft small">Keep this window open, with the lid open and the charger in.</span><span class="soft small" id="free"></span>'),
+  arrived:()=>{const a=S.arrived,o=(k,l,n)=>a[k]?'<label class="opt"><input type="checkbox" data-fin="'+k+'" checked><span>'+l+'<small>'+n+'</small></span></label>':'';
+    const rows=o('files','Move files into Desktop, Documents and the other folders','Files already on this laptop are never replaced')+o('settings','Apply Windows settings and app preferences','This laptop\'s current Windows settings are backed up first')+o('wifi','Add Wi-Fi networks','Networks this laptop already knows are left alone')+o('passwords','Import browser passwords','You do this in each browser. The files are deleted afterwards');
+    return page(S.earlier?'An earlier transfer is waiting':'Everything has arrived',(a.missing?'<div class="box warn">The old laptop could not copy '+plural(a.missing,'item')+'.</div>':'')+(rows?'<p class="soft">Choose what to put in place now.</p>'+rows:'<p>There is nothing to put in place.</p>'),(S.earlier?act('receive','Receive from the old laptop again'):'<span></span>')+'<button class="go" id="finish">Finish setup</button>')},
+  import:()=>page('Import your browser passwords','<p>In the matching browser, paste the address, import, and choose the file:</p>'+S.found.map(f=>'<div class="row" style="margin-bottom:6px"><span class="path">'+esc(f)+'</span><button data-copy="'+esc(f)+'">Copy path</button></div>').join('')+guide(S.guide)+'<p style="margin-top:12px">Check that a few passwords show up in the browser before you continue.</p>','<span class="soft small">This deletes the readable password files.</span>'+act('imported','I have imported them',1)),
+  placing:()=>page('Putting everything in place','<p class="soft">Large folders can take a while. Keep this window open.</p><div id="steps">'+steps(S.phases)+'</div>'),
+  finished:()=>{const l=S.left,n=[];
+    if(S.settingsApplied)n.push('Sign out of Windows and back in to see all of the settings.');
+    if(l.files)n.push('Some files are still in <span class="path">'+esc(S.staging)+'</span>. They were not moved because a different file with that name is already here, or because you chose not to.');
+    if(l.other)n.push('Folders from outside your user folder are in <span class="path">'+esc(S.staging)+'\\Other</span>.');
+    if(S.appPage)n.push('The app list with download links is on your Desktop.');
+    n.push('Check your files before you erase the old laptop.');
+    return page('Finished',(S.phases.length?steps(S.phases):'')+'<ul style="padding-left:20px">'+n.map(x=>'<li>'+x+'</li>').join('')+'</ul>','<span class="row">'+(l.files||l.other?act('folder','Open leftover folder'):'')+(S.appPage?act('apps','Open app list'):'')+'</span>'+act('close','Close',1))},
+  failed:()=>page('The transfer stopped','<p>'+esc(S.reason)+'</p><p class="soft">Files already copied are kept.</p>',act('close','Close')+act('restart','Start over',1)),
+  updating:()=>page('Installing an update','<p>This takes a few seconds. Your pairing and choices are kept.</p>'),
+  closed:()=>page('All done','<p>You can close this window.</p>'),
+};
+
+const duration=s=>s>=5400?(s/3600).toFixed(1)+' hours':s>=90?Math.ceil(s/60)+' minutes':'a minute or two';
+function choosePaint(){
+  const secs=S.rate>0&&!measuring()?total()/S.rate:0,late=secs>1800&&S.rate<S.slow;
+  $('slow').hidden=!late;
+  if(late){const t='This connection is slow, so this will take about '+duration(secs)+'. A network cable from each laptop to the router, or its 5 GHz Wi-Fi, is usually much faster. To switch, close this window, change the connection on both laptops, and run START again.';if($('slow').textContent!==t)$('slow').textContent=t}
+  for(const i of S.items){if(!(i.id in pick.files))pick.files[i.id]=i.chosen;const e=document.querySelector('[data-size="'+i.id+'"]');if(e)e.textContent=itemSize(i)}
+  for(const k of['files','settings','passwords'])document.querySelector('[data-sum="'+k+'"]').textContent=summary(k);
+  $('sum').textContent=(measuring()?'Measuring... ':size(total())+' to send'+(secs>0?', about '+duration(secs):'')+'. ')+size(S.free)+' free on the new laptop.';
+  $('start').disabled=!!S.busy;$('start').textContent=S.busy?'Checking...':'Start transfer';
+}
+function paintChecks(){
+  const l=S.checks||[],h=checkRows(l),n=k=>l.filter(c=>c.status===k).length,bad=n('fail'),look=n('warn');
+  if($('checks').dataset.h!==h){$('checks').innerHTML=h;$('checks').dataset.h=h}
+  const v=S.checking?'Checking...':bad?plural(bad,'setting')+' will stop the transfer. Fix '+(bad===1?'it':'them')+', then check again.':look?'Ready, with '+plural(look,'thing')+' to look at first.':'Everything is ready.';
+  if($('verdict').textContent!==v)$('verdict').textContent=v;
+  $('verdict').className='box '+(S.checking?'':bad?'err':look?'warn':'good');
+  $('recheck').hidden=$('cont').hidden=!!S.checking;$('cont').textContent=bad?'Continue anyway':'Continue';$('cont').className=bad?'':'go';$('recheck').className=bad?'go':'';
+}
+function paint(){
+  if($('checks'))paintChecks();
+  if($('err')){$('err').hidden=!S.error;if($('err').textContent!==S.error)$('err').textContent=S.error}
+  if(S.screen==='connect'){$('addr').hidden=!S.askAddress;$('connect').disabled=!!S.busy;$('connect').textContent=S.busy?'Connecting...':'Connect'}
+  if(S.screen==='choose')choosePaint();
+  if(S.screen==='copy'){paintBars(S.prog,S.copy,S.phases);const p=S.copy==='paused';$('ctl').hidden=!['copying','paused'].includes(S.copy);$('pause').textContent=p?'Resume':'Pause';$('pause').dataset.do=p?'resume':'pause'}
+  if(S.screen==='export'){const n=S.found.length;$('found').textContent=n?'Found: '+S.found.join(', '):'No exported file in the folder yet.';$('sendpw').disabled=!n}
+  if(S.screen==='placing'){const h=steps(S.phases);if($('steps').dataset.h!==h){$('steps').innerHTML=h;$('steps').dataset.h=h}}
+  if(S.screen==='waiting'){$('free').textContent=size(S.free)+' free on this laptop';
+    if(S.remote){const r=S.remote,b=r.Phases&&r.Phases.length&&r.State!=='choosing';$('rbars').hidden=!b;$('quiet').hidden=!S.quiet;
+      const t={choosing:'Connected. Choose what to move on the old laptop',paused:'Paused on the old laptop',stopped:'Stopped on the old laptop. It can carry on from there',attention:'The old laptop needs you'}[r.State]||'Receiving';if($('rhead').textContent!==t)$('rhead').textContent=t;
+      if(b)paintBars(r.Prog,r.State,r.Phases)}}
+  $('title').textContent=S.role==='old'?'Old laptop, sending':S.role==='new'?'New laptop, receiving':'Laptop transfer';$('pc').textContent=S.computer||'';
+  const log=(S.log||[]).map(l=>'<li'+(l.warn?' class="w"':'')+'>'+esc(l.t)+' '+esc(l.m)+'</li>').join('');
+  if($('log').dataset.h!==log){$('log').innerHTML=log;$('log').dataset.h=log;$('more').hidden=!log}
+}
+function render(){
+  if(S.screen==='updating'&&shown.startsWith('connect'))typed={name:$('name').value,code:$('code').value,address:$('address').value};
+  if(S.kit!==undefined){if(kit!==null&&kit!==S.kit){sessionStorage.setItem('keep',JSON.stringify({pick,sec,typed}));location.reload();return}kit=S.kit}
+  const key=S.screen+(S.screen==='waiting'?!!S.remote:'')+(S.screen==='choose'?S.items.map(i=>i.id).join():'')+(S.screen==='trouble'?S.trouble:'');
+  if(key!==shown){
+    if(S.screen==='choose')for(const i of S.items)if(!(i.id in pick.files))pick.files[i.id]=i.chosen;
+    if(S.screen==='choose')for(const b of S.browsers)if(!(b.id in pick.browsers))pick.browsers[b.id]=true;
+    const first=!shown;shown=key;$('main').innerHTML=(VIEWS[S.screen]||VIEWS.loading)();
+    if(!first&&$('head'))$('head').focus();
+    if(S.screen==='connect'){for(const k in typed)if(typed[k])$(k).value=typed[k];typed={};$($('name').value?'code':'name').focus()}
+  }
+  paint();
+}
+document.addEventListener('click',async e=>{
+  const b=e.target.closest('button');if(!b)return;const d=b.dataset;
+  if(d.do)send(d.page?{do:d.do,page:d.page}:{do:d.do},b);
+  else if(d.sec){sec=d.sec;$('nav').innerHTML=nav();$('panel').innerHTML=panel();choosePaint();document.querySelector('[data-sec="'+sec+'"]').focus()}
+  else if(d.copy!==undefined){try{await navigator.clipboard.writeText(d.copy);const t=b.textContent;b.textContent='Copied';setTimeout(()=>{b.textContent=t},1500)}catch(x){}}
+  else if(b.id==='start')send({do:'start',files:tickedFiles().map(i=>i.id),settings:tickedSettings(),browsers:tickedBrowsers(),wifi:wifi()},b);
+  else if(b.id==='finish')send({do:'finish',...Object.fromEntries([...document.querySelectorAll('[data-fin]')].map(x=>[x.dataset.fin,x.checked]))},b);
+});
+document.addEventListener('submit',e=>{e.preventDefault();send({do:'connect',name:$('name').value,code:$('code').value,address:S.askAddress?$('address').value:''},$('connect'))});
+document.addEventListener('change',e=>{
+  const{kind,key}=e.target.dataset,on=e.target.checked;if(!kind)return;
+  if(kind==='wifi')pick.wifi=on;else pick[kind][key]=on;
+  const own={files:'files',settings:'settings',wifi:'passwords',browsers:'passwords'}[kind];
+  // Ticking something inside a section that is off turns the section on.
+  if(own&&on&&!pick.sections[own]){pick.sections[own]=true;document.querySelector('[data-kind=sections][data-key='+own+']').checked=true}
+  choosePaint();
+});
+async function poll(){
+  try{const r=await fetch('state',{headers:{'X-Window':'1'}});if(!r.ok)throw 0;S=await r.json();misses=0;$('gone').hidden=true;render()}
+  catch(e){if(++misses>(S&&S.screen==='updating'?100:4)&&!(S&&S.screen==='closed'))$('gone').hidden=false}
+  if(!(S&&S.screen==='closed'))setTimeout(poll,600);
+}
+poll();
+</script></body></html>
