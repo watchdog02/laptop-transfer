@@ -30,7 +30,7 @@ input[type=checkbox]{width:17px;height:17px;margin:3px 0 0;accent-color:var(--ac
 .sec button{flex:1;text-align:left;border:0;background:none;padding:0}.sec b{display:block;font-weight:600}
 .opt{display:flex;gap:11px;padding:9px 0;border-bottom:1px solid var(--line);cursor:pointer}.opt:last-child{border:0}
 .opt span{flex:1;min-width:0}.opt small{display:block;color:var(--soft);font-size:13px;overflow-wrap:anywhere}.opt em{font-style:normal;color:var(--soft);max-width:48%;text-align:right}
-.code{font:600 30px/1.3 Consolas,ui-monospace,monospace;letter-spacing:.04em}
+.code{font:600 30px/1.3 Consolas,ui-monospace,monospace;letter-spacing:.12em}input.pin{font:600 22px/1.3 Consolas,ui-monospace,monospace;letter-spacing:.3em;max-width:130px}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:4px 18px;margin:12px 0 16px}.kv dt{color:var(--soft)}.kv dd{margin:0}
 .track{height:10px;border-radius:5px;background:var(--track);overflow:hidden;margin:8px 0}.track div{height:100%;background:var(--act);width:0}
 .big{font-size:26px;font-weight:600}.ends{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
@@ -55,7 +55,7 @@ const esc=t=>String(t??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const size=b=>b>=1073741824?(b/1073741824).toFixed(1)+' GB':b>0&&b<104858?Math.max(1,Math.round(b/1024))+' KB':(b/1048576).toFixed(1)+' MB';
 const plural=(n,w)=>Number(n).toLocaleString()+' '+w+(n==1?'':'s');
 const SETTINGS=[['wallpaper','Wallpaper'],['colors','Light or dark mode and accent color'],['taskbar','Taskbar and File Explorer options'],['input','Mouse, cursor and keyboard'],['accessibility','Accessibility'],['region','Region and date formats'],['preferences','App preferences','Office signatures and templates, VS Code, Notepad++, Windows Terminal'],['apps','App list with download links','Apps themselves cannot be copied. The new laptop gets a page of links.']];
-let S=null,shown='',sec='files',misses=0,kit=null,typed={};
+let S=null,shown='',sec='files',misses=0,kit=null,typed={},near='';
 // What is ticked. Folder ticks start from the laptop's own suggestion.
 const pick={sections:{files:true,settings:true,passwords:true},files:{},settings:Object.fromEntries(SETTINGS.map(s=>[s[0],true])),wifi:true,browsers:{}};
 // After an update the page loads again. What was ticked or typed is put back once, then forgotten.
@@ -125,7 +125,7 @@ const VIEWS={
   linkcheck:()=>checkPage('Do the laptops work together?','This sends a small made-up file to the new laptop and removes it again.'),
   loading:()=>page('One moment...',''),
   role:()=>page('Which laptop is this?','<p class="soft">This one is called '+esc(S.computer)+'.</p><div class="row">'+act('old','Old laptop, it sends')+act('new','New laptop, it receives')+'</div>'),
-  connect:()=>page('Connect to the new laptop','<p class="soft">Run START on the new laptop first. It shows the name and pairing code to type here.</p><form id="form"><div class="field"><label for="name">Computer name</label><input type="text" id="name" autocomplete="off" spellcheck="false" value="'+esc(S.name)+'"></div><div class="field"><label for="code">Pairing code</label><input type="text" id="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX"></div><div class="field" id="addr" hidden><label for="address">IP address shown on the new laptop</label><input type="text" id="address" autocomplete="off"></div><button class="go" id="connect">Connect</button></form>'),
+  connect:()=>page('Connect to the new laptop','<p class="soft">Run START on the new laptop first and press Get ready. It then shows up here, with a pairing code on its own screen.</p><div id="near" role="status"></div><form id="form"><div class="field"><label for="name">Computer name</label><input type="text" id="name" autocomplete="off" spellcheck="false" value="'+esc(S.name)+'"></div><div class="field"><label for="code">Pairing code</label><input type="text" id="code" class="pin" autocomplete="off" inputmode="numeric" maxlength="4" placeholder="0000"></div><div class="field" id="addr" hidden><label for="address">IP address shown on the new laptop</label><input type="text" id="address" autocomplete="off"></div><button class="go" id="connect">Connect</button></form>'),
   choose:()=>'<div class="split"><div class="nav" id="nav">'+nav()+'</div><div class="pad">'+err()+'<div class="box warn" id="slow" role="status" hidden></div><div id="panel">'+panel()+'</div></div></div><div class="foot"><span class="soft" id="sum"></span><button class="go" id="start">Start transfer</button></div>',
   copy:()=>page('Sending to '+esc(S.name),bars(S.prog,S.copy,S.phases,'p-'),'<span class="soft small">Started at '+esc(S.started)+'. Keep both laptops open and plugged in.</span><span class="row" id="ctl"><button data-do="pause" id="pause">Pause</button><button data-do="stop">Stop</button></span>'),
   export:()=>page('Export your browser passwords','<p>In each browser, paste the address, export, and save the file in this folder:</p><div class="row"><span class="path"><b>'+esc(S.folder)+'</b></span><button data-copy="'+esc(S.folder)+'">Copy folder</button></div><p class="soft" style="margin-top:12px">Windows asks for your PIN or password first. The exported files are readable by anyone, so they are deleted from this laptop as soon as you continue.</p>'+guide(S.guide)+'<p id="found" role="status" style="margin-top:12px"></p>','<button data-do="skip">Skip passwords</button><button class="go" data-do="send" id="sendpw">Send passwords</button>'),
@@ -133,7 +133,7 @@ const VIEWS={
   stopped:()=>page('Stopped','<p>Files already copied stay on the new laptop. When you carry on, they are skipped.</p>',act('again','Carry on',1)),
   sent:()=>page('Everything you chose was sent','<p>Nothing was removed from this laptop. <b>Finish on the new laptop.</b></p>'+steps(S.phases)+'<p class="soft" style="margin-top:16px">Check your files on the new laptop before you erase this one.</p>',act('close','Close',1)),
   welcome:()=>page('Get this laptop ready to receive','<p>While it waits, this laptop uses a temporary account, a shared folder and a firewall rule, for your local network only. All three are removed at the end.</p><p class="soft">Keep it plugged in with the lid open.</p>',act('receive','Get ready',1)),
-  waiting:()=>S.remote?page('<span id="rhead"></span>','<div class="box warn" id="quiet" hidden>Nothing heard from the old laptop for a while. It may be busy or asleep. Check its window.</div><div id="rbars">'+bars(null,'',[],'p-')+'</div>','<span class="soft small">Pairing code '+esc(S.code)+'. Keep this window open.</span><span class="soft small" id="free"></span>'):page('Ready to receive','<p class="soft">Run START on the old laptop and type these in its window:</p><dl class="kv"><dt>Pairing code</dt><dd class="code">'+esc(S.code)+'</dd><dt>Computer name</dt><dd><b>'+esc(S.computer)+'</b></dd><dt>IP address</dt><dd>'+esc(S.ip)+'</dd></dl>','<span class="soft small">Keep this window open, with the lid open and the charger in.</span><span class="soft small" id="free"></span>'),
+  waiting:()=>S.remote?page('<span id="rhead"></span>','<div class="box warn" id="quiet" hidden>Nothing heard from the old laptop for a while. It may be busy or asleep. Check its window.</div><div id="rbars">'+bars(null,'',[],'p-')+'</div>','<span class="soft small"><span id="pinfoot"></span> Keep this window open.</span><span class="soft small" id="free"></span>'):page('Ready to receive','<p class="soft">Run START on the old laptop and type these in its window:</p><dl class="kv"><dt>Pairing code</dt><dd class="code" id="pin"></dd><dt>Computer name</dt><dd><b>'+esc(S.computer)+'</b></dd><dt>IP address</dt><dd>'+esc(S.ip)+'</dd></dl><p id="seek" role="status"></p><div class="box warn" id="pinnote" role="status" hidden></div>','<span class="soft small">Keep this window open, with the lid open and the charger in.</span><span class="soft small" id="free"></span>'),
   arrived:()=>{const a=S.arrived,o=(k,l,n)=>a[k]?'<label class="opt"><input type="checkbox" data-fin="'+k+'" checked><span>'+l+'<small>'+n+'</small></span></label>':'';
     const rows=o('files','Move files into Desktop, Documents and the other folders','Files already on this laptop are never replaced')+o('settings','Apply Windows settings and app preferences','This laptop\'s current Windows settings are backed up first')+o('wifi','Add Wi-Fi networks','Networks this laptop already knows are left alone')+o('passwords','Import browser passwords','You do this in each browser. The files are deleted afterwards');
     return page(S.earlier?'An earlier transfer is waiting':'Everything has arrived',(a.missing?'<div class="box warn">The old laptop could not copy '+plural(a.missing,'item')+'.</div>':'')+(rows?'<p class="soft">Choose what to put in place now.</p>'+rows:'<p>There is nothing to put in place.</p>'),(S.earlier?act('receive','Receive from the old laptop again'):'<span></span>')+'<button class="go" id="finish">Finish setup</button>')},
@@ -169,15 +169,25 @@ function paintChecks(){
   $('verdict').className='box '+(S.checking?'':bad?'err':look?'warn':'good');
   $('recheck').hidden=$('cont').hidden=!!S.checking;$('cont').textContent=bad?'Continue anyway':'Continue';$('cont').className=bad?'':'go';$('recheck').className=bad?'go':'';
 }
+function paintNear(){
+  const l=S.nearby||[],box=$('near'),n=$('name');
+  // Only one there and nothing typed yet: choose it. Anything already typed is left alone.
+  if(l.length===1&&l[0].kind==='window'&&!n.value&&!near){near=l[0].name;n.value=near;$('code').focus()}
+  const h=l.length?'<ul class="steps">'+l.map(x=>{const on=x.name===n.value.trim().toUpperCase();return '<li class="done"><i>Found</i><span><b>'+esc(x.name)+'</b><br><small>'+(x.kind==='window'?esc(x.address):'Runs the text version. Use the same version on both laptops.')+'</small></span>'+(x.kind!=='window'?'':on?'<small>Chosen</small>':'<button data-near="'+esc(x.name)+'">Choose</button>')+'</li>'}).join('')+'</ul>':'<p class="soft">Looking for the new laptop...</p>';
+  if(box.dataset.h!==h){box.innerHTML=h;box.dataset.h=h}
+}
 function paint(){
   if($('checks'))paintChecks();
   if($('err')){$('err').hidden=!S.error;if($('err').textContent!==S.error)$('err').textContent=S.error}
-  if(S.screen==='connect'){$('addr').hidden=!S.askAddress;$('connect').disabled=!!S.busy;$('connect').textContent=S.busy?'Connecting...':'Connect'}
+  if(S.screen==='connect'){paintNear();$('addr').hidden=!S.askAddress;$('connect').disabled=!!S.busy;$('connect').textContent=S.busy?'Connecting...':'Connect'}
   if(S.screen==='choose')choosePaint();
   if(S.screen==='copy'){paintBars(S.prog,S.copy,S.phases);const p=S.copy==='paused';$('ctl').hidden=!['copying','paused'].includes(S.copy);$('pause').textContent=p?'Resume':'Pause';$('pause').dataset.do=p?'resume':'pause'}
   if(S.screen==='export'){const n=S.found.length;$('found').textContent=n?'Found: '+S.found.join(', '):'No exported file in the folder yet.';$('sendpw').disabled=!n}
   if(S.screen==='placing'){const h=steps(S.phases);if($('steps').dataset.h!==h){$('steps').innerHTML=h;$('steps').dataset.h=h}}
   if(S.screen==='waiting'){$('free').textContent=size(S.free)+' free on this laptop';
+    if($('pinfoot')){const c=S.codeOff?'Pairing is off.':'Pairing code '+S.code+'.';if($('pinfoot').textContent!==c)$('pinfoot').textContent=c}
+    if($('pin')){const c=S.codeOff?'Off':S.code,t=S.codeOff?'Pairing is off after too many wrong codes. Close this window and run START again.':S.codeNew?'This is a new code. The previous one stopped working after 3 wrong tries.':'';if($('pin').textContent!==c)$('pin').textContent=c;if($('pinnote').textContent!==t)$('pinnote').textContent=t;$('pinnote').hidden=!t}
+    if($('seek')){const n=S.seekers||[],t=n.length?n.join(' and ')+(n.length>1?' have':' has')+' found this laptop. Type the pairing code there.':'Waiting for the old laptop...';if($('seek').textContent!==t)$('seek').textContent=t;$('seek').className=n.length?'box good':'soft'}
     if(S.remote){const r=S.remote,b=r.Phases&&r.Phases.length&&r.State!=='choosing';$('rbars').hidden=!b;$('quiet').hidden=!S.quiet;
       const t={choosing:'Connected. Choose what to move on the old laptop',paused:'Paused on the old laptop',stopped:'Stopped on the old laptop. It can carry on from there',attention:'The old laptop needs you'}[r.State]||'Receiving';if($('rhead').textContent!==t)$('rhead').textContent=t;
       if(b)paintBars(r.Prog,r.State,r.Phases)}}
@@ -201,12 +211,14 @@ function render(){
 document.addEventListener('click',async e=>{
   const b=e.target.closest('button');if(!b)return;const d=b.dataset;
   if(d.do)send(d.page?{do:d.do,page:d.page}:{do:d.do},b);
+  else if(d.near){near=d.near;$('name').value=near;paintNear();$('code').focus()}
   else if(d.sec){sec=d.sec;$('nav').innerHTML=nav();$('panel').innerHTML=panel();choosePaint();document.querySelector('[data-sec="'+sec+'"]').focus()}
   else if(d.copy!==undefined){try{await navigator.clipboard.writeText(d.copy);const t=b.textContent;b.textContent='Copied';setTimeout(()=>{b.textContent=t},1500)}catch(x){}}
   else if(b.id==='start')send({do:'start',files:tickedFiles().map(i=>i.id),settings:tickedSettings(),browsers:tickedBrowsers(),wifi:wifi()},b);
   else if(b.id==='finish')send({do:'finish',...Object.fromEntries([...document.querySelectorAll('[data-fin]')].map(x=>[x.dataset.fin,x.checked]))},b);
 });
 document.addEventListener('submit',e=>{e.preventDefault();send({do:'connect',name:$('name').value,code:$('code').value,address:S.askAddress?$('address').value:''},$('connect'))});
+document.addEventListener('input',e=>{if(e.target.id==='name')paintNear()});
 document.addEventListener('change',e=>{
   const{kind,key}=e.target.dataset,on=e.target.checked;if(!kind)return;
   if(kind==='wifi')pick.wifi=on;else pick[kind][key]=on;

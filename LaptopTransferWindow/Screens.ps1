@@ -223,6 +223,8 @@ function Open-Window {
 # ---------- OLD laptop ----------
 
 function Find-Address([string]$Name) {
+    $seen = $script:Nearby[$Name.ToUpper()]
+    if ($seen -and (Test-Smb $seen.Address)) { return $seen.Address }
     foreach ($n in @($Name, "$Name.local")) {
         try {
             foreach ($ip in [System.Net.Dns]::GetHostAddresses($n)) {
@@ -230,37 +232,56 @@ function Find-Address([string]$Name) {
             }
         } catch { }
     }
+    $a = Find-ByName $Name
+    if ($a -and (Test-Smb $a)) { return $a }
     return $null
 }
 
+function Update-Nearby {
+    # The laptops found so far, for the connect screen.
+    Search-Nearby
+    $list = @($script:Nearby.Values | Sort-Object { $_.Name } | ForEach-Object { @{ name = $_.Name; address = $_.Address; kind = $_.Kind } })
+    $key = ($list | ForEach-Object { "$($_.name) $($_.address) $($_.kind)" }) -join '|'
+    if ($key -ne $script:NearbyShown) { $script:NearbyShown = $key; $script:Ui.nearby = $list; Publish-Ui }
+}
+
 function Connect-FromWindow {
-    Show-Screen 'connect' @{ name = $script:NewName; askAddress = $false; busy = $false }
+    $script:NearbyShown = ''
+    try { Read-Connection } finally { Close-Finder }
+}
+
+function Read-Connection {
+    Show-Screen 'connect' @{ name = $script:NewName; askAddress = $false; busy = $false; nearby = @() }
     while ($true) {
-        $c = Wait-Ui @('connect')
+        $c = Wait-Ui @('connect') { [void](Update-Nearby) }
         $name = ([string]$c.name).Trim()
         $typed = ([string]$c.address).Trim()
         if ($name -notmatch '^[A-Za-z0-9-]{1,63}$') { Show-Problem 'Type the computer name exactly as the new laptop shows it.'; continue }
         if ($name -eq $env:COMPUTERNAME) { Show-Problem 'That is this laptop''s name. Type the name shown on the new laptop.'; continue }
-        if (([string]$c.code -replace '[^A-Za-z0-9]', '').Length -ne 12) { Show-Problem 'The pairing code has 12 letters and numbers.'; continue }
+        $code = [string]$c.code -replace '\s', ''
+        if ($code -notmatch '\A[0-9]{4}\z') { Show-Problem 'The pairing code is the 4 numbers on the new laptop''s screen.'; continue }
         $script:NewName = $name
         $script:Ui.name = $name; $script:Ui.busy = $true; $script:Ui.error = ''; Publish-Ui
         $address = $null
         if ($typed) { if ($typed -match '^\d{1,3}(\.\d{1,3}){3}$' -and (Test-Smb $typed)) { $address = $typed } }
         else { $address = Find-Address $name }
-        $script:Ui.busy = $false
         if (-not $address) {
+            $script:Ui.busy = $false
             $script:Ui.askAddress = $true
             Show-Problem (Get-ConnectAdvice $name $typed)
             continue
         }
-        $password = ConvertTo-TransferPassword $c.code
+        $pair = Invoke-Pairing $address $name $code
+        $script:Ui.busy = $false
+        if ($pair.Why) { Show-Problem (Get-PairAdvice $pair); continue }
+        $password = ConvertTo-TransferPassword $pair.Secret
         try {
             $root = Connect-Share $address $password
             $script:Link = @{ Root = $root; Password = $password; Address = $address }
             return
         } catch {
             Say "Could not connect: $($_.Exception.Message)" 'Yellow'
-            Show-Problem 'Found the new laptop, but it did not accept the connection. Check the pairing code and try again.'
+            Show-Problem 'The code was right, but the new laptop did not accept the connection. Look at the results of its own check, then try again.'
         }
     }
 }
@@ -559,30 +580,26 @@ function Invoke-OldFlow {
 
 # ---------- NEW laptop ----------
 
-function New-PairingCode {
-    $alphabet = 'abcdefghjkmnpqrstuvwxyz23456789'
-    $bytes = New-Object byte[] 12
-    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-    $c = -join ($bytes | ForEach-Object { $alphabet[$_ % $alphabet.Length] })
-    return $c.Substring(0, 4) + '-' + $c.Substring(4, 4) + '-' + $c.Substring(8, 4)
-}
-
 function Clear-Secrets {
     Remove-PrivateFolder "$Staging\Passwords"
     Remove-PrivateFolder "$Staging\Settings\WiFi"
 }
 
-function Receive-Everything([string]$Code) {
+function Receive-Everything([string]$Code, [string]$Secret) {
     Clear-Secrets          # left behind only if this window was closed by force last time
     Remove-Item -LiteralPath "$Staging\_done.json", "$Staging\_progress.json" -Force -ErrorAction SilentlyContinue
+    # Before 4-number codes the code itself was the password. An old laptop paired that way stays connected.
+    if ($Code -and $Code -notmatch '\A[0-9]{4}\z') { $Secret = $Code; $Code = '' }
     if (-not $Code) { $Code = New-PairingCode }
-    $script:PairingCode = $Code
+    if (-not $Secret) { $Secret = New-PairingSecret }
+    Start-Pairing $Code $Secret
     try {
-        Open-Receiver $code
+        Open-Receiver $Secret
+        Open-Beacon
         Write-Info
         ConvertTo-Json @($script:NewChecks) -Depth 4 | Set-Content -LiteralPath "$Staging\_checks.json" -Encoding UTF8
         $ips = @(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } | ForEach-Object { $_.IPv4Address.IPAddress })
-        Show-Screen 'waiting' @{ code = $code.ToUpper(); ip = ($ips -join ', '); free = $script:Prog.FreeBytes; remote = $null; quiet = $false }
+        Show-Screen 'waiting' @{ code = $script:PairState.Code; codeOff = $false; codeNew = $false; ip = ($ips -join ', '); free = $script:Prog.FreeBytes; remote = $null; quiet = $false; seekers = @() }
         Send-Report -State 'waiting'
         $beat = -1
         $heard = Get-Date
@@ -597,6 +614,9 @@ function Receive-Everything([string]$Code) {
             $script:Ui.quiet = ($beat -ge 0 -and ((Get-Date) - $heard).TotalSeconds -gt 90)
             if ((Get-Date) -gt $info) { try { Write-Info; $script:Ui.free = $script:Prog.FreeBytes } catch { }; $info = (Get-Date).AddMinutes(1) }
             Publish-Ui
+            Send-FindAnswers
+            $script:Ui.seekers = @($script:Seekers.Keys | Sort-Object)
+            $script:Ui.code = $script:PairState.Code; $script:Ui.codeOff = $script:PairState.Off; $script:Ui.codeNew = $script:PairState.Rounds -gt 0
             [void](Read-UiCommand)
             Send-Report
             Invoke-PendingUpdate
@@ -683,7 +703,8 @@ function Invoke-NewFlow {
     $r = $script:Resume
     $script:Resume = $null
     $code = ''
-    if ($r) { $code = [string]$r.Code }
+    $secret = ''
+    if ($r) { $code = [string]$r.Code; $secret = [string]$r.Secret }
     $waiting = -not $code -and (Test-Path -LiteralPath "$Staging\_done.json")
     while ($true) {
         if (-not $waiting) {
@@ -701,8 +722,9 @@ function Invoke-NewFlow {
                 [void](Wait-Ui @('receive'))
             }
             Show-Screen 'loading'
-            Receive-Everything $code
+            Receive-Everything $code $secret
             $code = ''
+            $secret = ''
         }
         $arrived = Get-Arrived
         Show-Screen 'arrived' @{ arrived = $arrived; earlier = $waiting }

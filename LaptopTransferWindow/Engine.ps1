@@ -712,6 +712,7 @@ function Open-Receiver([string]$Code) {
 
 function Close-Receiver {
     # Each step on its own, so one failure never leaves the rest behind.
+    Close-Beacon
     try { Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue | Remove-SmbShare -Force } catch { Say "Could not remove the share: $_" 'Yellow' }
     try { Remove-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue } catch { Say "Could not remove the firewall rule: $_" 'Yellow' }
     try {

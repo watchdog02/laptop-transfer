@@ -10,7 +10,6 @@ $script:KitVersion = [int64]0
 $script:Restart = $null        # set when this process should hand over to a newer version
 $script:Resume = $null         # set when this process took over from an older version
 $script:UpdateTried = [int64]0
-$script:PairingCode = ''
 try { $script:KitVersion = [int64](Get-Content -LiteralPath "$KitDir\version.json" -Raw | ConvertFrom-Json).Version } catch { }
 
 function Test-SafeToUpdate {
@@ -60,7 +59,7 @@ function Install-Update($Update) {
             [System.IO.File]::WriteAllBytes((Join-Path $new $f.Name), [Convert]::FromBase64String([string]$f.Data))
             $names += [string]$f.Name
         }
-        foreach ($n in 'START.cmd', 'Window.ps1', 'Engine.ps1', 'Screens.ps1', 'window.html') { if ($names -notcontains $n) { throw "The update has no $n." } }
+        foreach ($n in 'START.cmd', 'Window.ps1', 'Engine.ps1', 'Finder.ps1', 'Screens.ps1', 'window.html') { if ($names -notcontains $n) { throw "The update has no $n." } }
         foreach ($n in $names) {
             if ($n -notlike '*.ps1') { continue }
             $errors = $null
@@ -93,7 +92,7 @@ function Invoke-PendingUpdate {
     $link = $null
     if ($script:Link) { $link = @{ Password = $script:Link.Password; Address = $script:Link.Address; Root = $script:Link.Root } }
     $script:Restart = @{ Role = $script:Ui.role; Screen = $script:Ui.screen; NewName = $script:NewName; Session = $script:Dash.Session; Link = $link
-        Code = $(if ($script:Ui.screen -eq 'waiting') { $script:PairingCode } else { '' }); Tried = $script:UpdateTried; Error = ''
+        Code = $(if ($script:Ui.screen -eq 'waiting') { $script:PairState.Code } else { '' }); Secret = $(if ($script:Ui.screen -eq 'waiting') { $script:PairState.Secret } else { '' }); Tried = $script:UpdateTried; Error = ''
         Rate = $script:LinkRate; CanResume = $script:LinkResume }
     Say 'Installing an update from the dashboard...' 'Cyan'
     Send-Report -Note 'Update installed. Restarting the window.'

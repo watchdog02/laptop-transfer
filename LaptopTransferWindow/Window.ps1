@@ -5,6 +5,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $DashFile = "$PSScriptRoot\dashboard.json"      # optional, written by the dashboard
 . "$PSScriptRoot\Engine.ps1"
+. "$PSScriptRoot\Finder.ps1"
 . "$PSScriptRoot\Screens.ps1"
 . "$PSScriptRoot\Checks.ps1"
 . "$PSScriptRoot\Update.ps1"

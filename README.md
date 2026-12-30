@@ -19,8 +19,8 @@ Both laptops need Windows 10 or 11, an administrator account, and the same netwo
 
 1. Start the dashboard: double-click `Open Dashboard.command` (macOS) or `Open Dashboard.bat` (Windows), or run `./open-dashboard.sh` (Linux).
 2. On both laptops, open the address it shows **with `/window` added to the end**, then extract the zip that downloads.
-3. On the **new** laptop, double-click `START` and choose **Get ready**. It shows its name and a pairing code.
-4. On the **old** laptop, double-click `START` and enter that name and code.
+3. On the **new** laptop, double-click `START` and choose **Get ready**. It shows its name and a 4-number pairing code.
+4. On the **old** laptop, double-click `START`. It finds the new laptop by itself; type the code.
 5. On the old laptop, tick the files, Windows settings and passwords to move, then press **Start transfer**.
 6. When everything has arrived, choose what to put in place on the new laptop and press **Finish setup**.
 
@@ -43,6 +43,8 @@ Use the same version on both laptops.
 
 Both versions also have:
 
+- **Automatic finding.** The old laptop finds the new one on the local network, and again if its address changes. Only the name and version are announced, never the pairing code.
+- **Short pairing code.** You type 4 numbers. They only unlock the handover of a long random password, using a password-authenticated key exchange (the SPAKE2 design). The code changes after 3 wrong tries, and pairing stops after 15.
 - **Clear counts.** For each folder: files found, already copied, left to copy, and only in the cloud.
 - **Slow connection help.** The measured speed gives an expected time, with a warning if it is slow. Fewer files are then sent at once, and files over 64 MB can resume if that mode is fast enough on your connection.
 - **Background reports.** A busy network does not hold up the copy or the dashboard's buttons.
@@ -61,7 +63,7 @@ Both versions also have:
 
 ## Security
 
-The dashboard and its controls open only on the computer running it. Laptops need a download code and a token. Progress reports contain folder names, sizes, laptop specs and error messages, and travel over plain HTTP, so use a network you trust. More in the [dashboard notes](dashboard/README.md).
+The dashboard and its controls open only on the computer running it. Laptops need a download code and a token. Progress reports contain folder names, sizes, laptop specs and error messages, and travel over plain HTTP, so use a network you trust. The 4-number pairing is this project's own implementation and has not been independently reviewed. More in the [dashboard notes](dashboard/README.md).
 
 ## Tests
 
@@ -71,4 +73,4 @@ python3 -m unittest discover tests
 
 The dashboard tests use only the standard library. They have been run on macOS, but not yet on Windows or Linux.
 
-The laptop kits are tested mainly with simulated Windows commands. The window version has also been used between two Windows 11 laptops for pairing, checks, folder counts and copying with live progress. Not yet confirmed on real Windows: pausing, installing an update, the slow connection changes, and resuming large files. Try a small folder first, and check your files before you erase anything.
+The laptop kits are tested mainly with simulated Windows commands. The window version has also been used between two Windows 11 laptops for pairing, checks, folder counts and copying with live progress. Not yet confirmed on real Windows: automatic finding, the 4-number pairing, pausing, installing an update, the slow connection changes, and resuming large files. Try a small folder first, and check your files before you erase anything.

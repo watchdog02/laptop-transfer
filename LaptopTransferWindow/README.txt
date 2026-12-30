@@ -3,8 +3,9 @@ LAPTOP TRANSFER, WINDOW VERSION: old Windows laptop -> new Windows laptop
 1. Put this whole folder on both laptops (extract the zip; do not run it from inside the zip).
 2. NEW laptop: double-click START and say Yes to the administrator prompt. In the window, choose
    New laptop if it asks. It checks this laptop's settings and says how to fix any problem.
-   Then choose Get ready. It shows a computer name and a pairing code.
-3. OLD laptop: double-click START, say Yes, look at the same check, and type the name and code.
+   Then choose Get ready. It shows a computer name and a 4-number pairing code.
+3. OLD laptop: double-click START, say Yes, look at the same check, choose the new laptop when it appears,
+   and type the code.
    It then sends a small test file to be sure the two laptops work together.
 4. OLD laptop: open Files, Windows settings and Passwords, tick what you want, and press Start transfer.
 5. NEW laptop: when everything has arrived, choose what to put in place and press Finish setup.
@@ -38,3 +39,13 @@ To skip the name questions, save a file called laptops.json in this folder on bo
 SPEED: a small test file is sent first, and you see how long the transfer should take. On a slow connection
 fewer files are sent at once, and large files can carry on where they stopped if the connection allows it.
 A network cable from each laptop to the router is fastest, then the router's 5 GHz Wi-Fi.
+
+FINDING EACH OTHER: while the new laptop shows a pairing code, the old laptop finds it by itself, so you only
+type the code. The two must be on the same network, not a guest network. The new laptop answers with its
+computer name and version, never the code, through a temporary firewall rule (UDP 8790, local network only)
+that is removed at the end. If it is not found, type its name or IP address as before.
+
+PAIRING CODE: the code is 4 numbers. It is not the password of the shared folder. That is long and random, and
+the laptops hand it over in a way that lets nobody work out the code or the password by listening in. After 3
+wrong codes the new laptop shows a new one, and after 15 it stops pairing until you run START there again.
+Both laptops need this same version of the program.
